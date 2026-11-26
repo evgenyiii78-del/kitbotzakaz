@@ -56,6 +56,8 @@ def init_db():
         # Safe, non-destructive migration for existing SQLite databases on Bothost.
         for column, definition in (
             ('status_code', 'INTEGER'),
+            ('retry_at', 'INTEGER NOT NULL DEFAULT 0'),
+            ('failures', 'INTEGER NOT NULL DEFAULT 0'),
             ('message_id', 'INTEGER'),
             ('message_chat_id', 'INTEGER'),
         ):
@@ -69,6 +71,10 @@ def init_db():
                      new_status INTEGER NOT NULL,
                      delivered INTEGER NOT NULL DEFAULT 0,
                      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+
+        c.execute("""CREATE TABLE IF NOT EXISTS sending (
+                     shop INTEGER, oid INTEGER, action TEXT, destination INTEGER,
+                     PRIMARY KEY(shop, oid))""")
 
 
 def get_config(key):
@@ -367,7 +373,7 @@ def sync_shop_orders(shop_id, fresh):
         for order_id, payload in fresh.items():
             status = status_value(payload)
             raw = json.dumps(payload, ensure_ascii=False)
-            prior = c.execute('''SELECT payload,notified,status_code
+            prior = c.execute('''SELECT payload,status_code
                                  FROM orders WHERE shop_id=? AND order_id=?''',
                               (shop_id, order_id)).fetchone()
             if prior is None:
@@ -375,13 +381,13 @@ def sync_shop_orders(shop_id, fresh):
                              VALUES(?,?,?,?,?)''',
                           (shop_id, order_id, raw, 1 if baseline else 0, status))
                 continue
-            old_payload, notified, stored_status = prior
+            old_payload, stored_status = prior
             if stored_status is None:
                 try:
                     stored_status = status_value(json.loads(old_payload))
                 except (ValueError, TypeError):
                     stored_status = None
-            if status is not None and stored_status is not None and status != stored_status and notified:
+            if status is not None and stored_status is not None and status != stored_status:
                 c.execute('''INSERT INTO status_events(shop_id,order_id,old_status,new_status)
                              VALUES(?,?,?,?)''', (shop_id, order_id, stored_status, status))
                 LOG.info('Status changed for order %s/%s: %s -> %s',
@@ -405,49 +411,78 @@ def is_missing_edit_target(exc):
             'message_id_invalid' in body)
 
 
-def deliver_shop_updates(shop_id, name, destination):
-    with db() as c:
-        pending = c.execute('''SELECT o.order_id,o.payload,o.notified,o.message_id,o.message_chat_id
-             FROM orders o
-             WHERE o.shop_id=? AND (o.notified=0 OR EXISTS (
-                 SELECT 1 FROM status_events e
-                 WHERE e.shop_id=o.shop_id AND e.order_id=o.order_id AND e.delivered=0))
-             ORDER BY o.order_id''', (shop_id,)).fetchall()
-    for oid, raw, notified, message_id, message_chat in pending:
+def finish_send(conn, shop, oid, action, destination, mid):
+    if action == 'card':
+        conn.execute("""UPDATE orders SET notified=1,message_id=?,message_chat_id=?
+                        WHERE shop_id=? AND order_id=?""", (mid, destination, shop, oid))
+    else:
+        conn.execute('UPDATE status_events SET delivered=1 WHERE event_id=?', (int(action),))
+    conn.execute('DELETE FROM sending WHERE shop=? AND oid=?', (shop, oid))
+
+
+send_lock = threading.RLock()
+
+
+def tracked_send(shop, oid, action, destination, body):
+    # Keep the intent across a crash until Telegram confirms or the owner reconciles it.
+    with send_lock:
+        with db() as c:
+            c.execute('INSERT INTO sending VALUES(?,?,?,?)', (shop, oid, action, destination))
         try:
-            current = json.loads(raw)
-            card = format_order(current, name, title='🍰 <b>Заказ Flowwow</b>')
-            if message_id is not None and message_chat == destination:
+            result = tg_send(destination, body)
+        except requests.HTTPError as exc:
+            if exc.response is not None and 400 <= exc.response.status_code < 500:
+                with db() as c:
+                    c.execute('DELETE FROM sending WHERE shop=? AND oid=?', (shop, oid))
+            raise
+        with db() as c:
+            finish_send(c, shop, oid, action, destination, int(result['message_id']))
+
+
+def deliver_shop_updates(shop_id, name, destination):
+    if int(get_config('tg_pause_until') or 0) > time.time():
+        return
+    with db() as c:
+        pending = c.execute("""SELECT order_id,payload,message_id,message_chat_id,failures
+             FROM orders o WHERE shop_id=? AND retry_at<=? AND
+             NOT EXISTS (SELECT 1 FROM sending WHERE shop=o.shop_id AND oid=o.order_id)
+             AND (notified=0 OR EXISTS (
+                 SELECT 1 FROM status_events e WHERE e.shop_id=o.shop_id AND e.order_id=o.order_id
+                 AND e.delivered=0)) ORDER BY order_id""", (shop_id, int(time.time()))).fetchall()
+    for oid, raw, mid, chat, failures in pending:
+        try:
+            payload = json.loads(raw)
+            title = '🍰 <b>Заказ Flowwow</b>' if mid or chat else '📋 <b>Карточка заказа Flowwow</b>'
+            card = format_order(payload, name, title=title)
+            if mid is not None and chat == destination:
                 try:
-                    tg_edit(destination, message_id, card)
+                    tg_edit(destination, mid, card)
                 except requests.HTTPError as exc:
                     if not is_missing_edit_target(exc):
                         raise
-                    result = tg_send(destination, card)
-                    message_id = int(result['message_id'])
-            else:
-                result = tg_send(destination, card)
-                message_id = int(result['message_id'])
+                    mid = None
+            if mid is None or chat != destination:
+                tracked_send(shop_id, oid, 'card', destination, card)
             with db() as c:
-                c.execute('''UPDATE orders SET notified=1,message_id=?,message_chat_id=?
-                             WHERE shop_id=? AND order_id=?''',
-                          (message_id, destination, shop_id, oid))
+                events = c.execute("""SELECT event_id,old_status,new_status FROM status_events
+                        WHERE shop_id=? AND order_id=? AND delivered=0 ORDER BY event_id""",
+                                   (shop_id, oid)).fetchall()
+            for event_id, old, new in events:
+                note = (f'<b>{esc(status_label(new))}</b> · заказ №{oid}\n'
+                        f'🏪 {esc(name)}\nПредыдущий статус: {esc(status_label(old))}')
+                tracked_send(shop_id, oid, str(event_id), destination, note)
             with db() as c:
-                events = c.execute('''SELECT event_id,old_status,new_status
-                    FROM status_events WHERE shop_id=? AND order_id=? AND delivered=0
-                    ORDER BY event_id''', (shop_id, oid)).fetchall()
-            for event_id, old_status, new_status in events:
-                note = (f'🔄 <b>Статус заказа №{esc(oid)} изменился</b>\n'
-                        f'🏪 {esc(name)}\n'
-                        f'{esc(status_label(old_status))} → <b>{esc(status_label(new_status))}</b>')
-                tg_send(destination, note)
-                with db() as c:
-                    c.execute('UPDATE status_events SET delivered=1 WHERE event_id=?', (event_id,))
-            LOG.info('Order %s/%s card synchronized; %s status alerts', shop_id, oid, len(events))
+                c.execute('UPDATE orders SET failures=0,retry_at=0 WHERE shop_id=? AND order_id=?',
+                          (shop_id, oid))
         except Exception as exc:
-            LOG.warning('Notification for order %s/%s failed: %s',
-                        shop_id, oid, type(exc).__name__)
-            break
+            LOG.warning('Notification for order %s/%s failed: %s', shop_id, oid, type(exc).__name__)
+            if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 429:
+                delay = int(exc.response.json().get('parameters', {}).get('retry_after', POLL_SECONDS))
+                put_config('tg_pause_until', int(time.time()) + max(1, delay))
+                return
+            with db() as c:
+                c.execute('UPDATE orders SET failures=failures+1,retry_at=? WHERE shop_id=? AND order_id=?',
+                          (int(time.time()) + min(900, POLL_SECONDS * 2**min(failures, 8)), shop_id, oid))
 
 
 def poll_once():
@@ -553,10 +588,10 @@ def menu_home():
     counts = menu_counts(rows)
     last_sync = get_config('last_sync_at') or 'ещё нет'
     body = ('🍰 <b>Кондитерская КиТ · Flowwow</b>\n'
-            'Выбери раздел, чтобы посмотреть заказы.\n'
+            f'Ждут принятия: <b>{counts["n"]}</b> · На доставке: <b>{counts["d"]}</b>\n'
             f'Всего в базе: <b>{len(rows)}</b>\n'
             f'Последняя синхронизация: {esc(last_sync)} (МСК)\n'
-            'Данные из базы, опрос API каждые 30 сек.')
+            f'Интервал проверки: {POLL_SECONDS} сек.')
     markup = {'inline_keyboard': [
         [menu_button(f'🆕 Новые · {counts["n"]}', 'km:n:0'),
          menu_button(f'✅ Принятые · {counts["a"]}', 'km:a:0')],
@@ -590,7 +625,10 @@ def menu_section(category, requested_page=0):
         product = next((p.get('name') for p in products
                         if isinstance(p, dict) and p.get('name')), 'Заказ')
         lines.append(f'• <b>№{esc(oid)}</b> · {esc(status_label(code))}')
-        lines.append(f'   {esc(str(product)[:52])} · {esc(local_timestamp(payload.get("createdDate")))}')
+        lines.append(esc(str(product)[:52]))
+        if payload.get('deliveryDateFrom'):
+            lines.append(f'Доставка с {esc(local_timestamp(payload["deliveryDateFrom"]))} (МСК)')
+        lines.append('')
         keyboard.append([menu_button(
             f'Открыть №{oid}',
             f'km:v:{shop_id}:{oid}:{category}:{page}')])
@@ -663,9 +701,9 @@ def render_menu_callback(data):
                 [menu_button('◀️ К списку', f'km:{category}:{page}')]]}
         payload = json.loads(item[0])
         name = get_config(f'shop_name_{shop_id}') or f'Магазин №{shop_id}'
-        return format_order(payload, name, title='🍰 <b>Карточка заказа</b>'), {
-            'inline_keyboard': [[menu_button('◀️ К списку', f'km:{category}:{page}'),
-                                 menu_button('🏠 Меню', 'km:h')]]}
+        rows = [[menu_button('◀️ К списку', f'km:{category}:{page}'), menu_button('🏠 Меню', 'km:h')]]
+        title = '🍰 <b>Карточка заказа</b>'
+        return format_order(payload, name, title=title), {'inline_keyboard': rows}
     return menu_home()
 
 
@@ -699,6 +737,7 @@ def handle_callback(call):
 def configure_telegram_menu():
     commands = [
         {'command': 'menu', 'description': 'Меню заказов 🍰'},
+        {'command': 'queue', 'description': 'Отправки для сверки'},
         {'command': 'new', 'description': 'Новые заказы'},
         {'command': 'accepted', 'description': 'Принятые заказы'},
         {'command': 'delivery', 'description': 'Заказы на доставке'},
@@ -800,6 +839,35 @@ def handle_update(update):
     # Do not let commands in unrelated groups disclose any order data.
     if kind in ('group', 'supergroup') and str(ident) != str(get_config('notify_chat_id')):
         return
+    if action == '/queue':
+        with send_lock, db() as c:
+            rows = c.execute('SELECT shop,oid,action,destination FROM sending ORDER BY shop,oid LIMIT 20').fetchall()
+        lines = ['Отправки для сверки с чатом:']
+        for shop, oid, operation, target in rows:
+            label = 'карточка' if operation == 'card' else f'смена статуса · событие {operation}'
+            lines.append(f'{shop} {oid} · {label} · чат {target}')
+        lines.append('После сверки: /retry магазин заказ или /sent магазин заказ. Для карточки добавьте ID сообщения.')
+        tg_send(ident, '\n'.join(lines) if rows else 'Очередь сверки пуста.')
+        return
+    if action in ('/retry', '/sent'):
+        if len(command) not in (3, 4) or not all(v.isdecimal() for v in command[1:]):
+            tg_send(ident, 'Формат: /retry магазин заказ или /sent магазин заказ [ID сообщения]')
+            return
+        shop, oid = map(int, command[1:3])
+        with send_lock, db() as c:
+            row = c.execute('SELECT action,destination FROM sending WHERE shop=? AND oid=?', (shop, oid)).fetchone()
+            answer = 'Записи для сверки нет.'
+            if row and action == '/retry':
+                c.execute('DELETE FROM sending WHERE shop=? AND oid=?', (shop, oid))
+                c.execute('UPDATE orders SET retry_at=0 WHERE shop_id=? AND order_id=?', (shop, oid))
+                answer = 'Отправка возвращена в очередь.'
+            elif row and row[0] == 'card' and (len(command) != 4 or int(command[3]) <= 0):
+                answer = 'Добавьте ID доставленной карточки последним аргументом.'
+            elif row:
+                finish_send(c, shop, oid, *row, int(command[3]) if len(command) == 4 else None)
+                answer = 'Доставка подтверждена.'
+        tg_send(ident, answer)
+        return
     if action == '/menu':
         body, markup = menu_home()
         tg_send(ident, body, reply_markup=markup)
@@ -813,12 +881,13 @@ def handle_update(update):
         tg_send(ident, body, reply_markup=markup)
     elif action == '/status':
         with db() as c:
+            uncertain = c.execute('SELECT count(*) FROM sending').fetchone()[0]
             shops = c.execute('SELECT COUNT(*) FROM shops_initialized').fetchone()[0]
             total = c.execute('SELECT COUNT(*) FROM orders WHERE notified=1').fetchone()[0]
             queued = c.execute('SELECT COUNT(*) FROM orders WHERE notified=0').fetchone()[0]
             pending_status = c.execute('SELECT COUNT(*) FROM status_events WHERE delivered=0').fetchone()[0]
         target = 'группа' if get_config('notify_chat_id') else 'личный чат'
-        tg_send(ident, f'✅ Бот активен\nМагазинов: {shops}\nИзвестных заказов: {total}\nОжидают отправки: {queued}\nНовых событий статуса: {pending_status}\nПроверка: каждые {POLL_SECONDS} сек.\nУведомления: {target}.')
+        tg_send(ident, f'✅ Бот активен\nМагазинов: {shops}\nИзвестных заказов: {total}\nОжидают отправки: {queued}\nНовых событий статуса: {pending_status}\nТребуют сверки: {uncertain} · /queue\nПроверка: каждые {POLL_SECONDS} сек.\nУведомления: {target}.')
     elif action == '/last':
         latest = last_stored_order()
         if latest is None:

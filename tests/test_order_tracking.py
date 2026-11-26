@@ -84,6 +84,32 @@ class OrderTrackerTests(unittest.TestCase):
             bot.deliver_shop_updates(1, 'КиТ', -100001)
             send.assert_not_called()
 
+    def test_timeout_isolated_and_confirmed_after_restart(self):
+        bot.sync_shop_orders(1, {101: order(), 102: order(102)})
+        bot.sync_shop_orders(1, {101: order(status=2)})
+        with mock.patch.object(bot, 'tg_send', side_effect=[TimeoutError(), {'message_id': 2}]) as send:
+            bot.deliver_shop_updates(1, 'КиТ', 55)
+            bot.init_db()
+            bot.deliver_shop_updates(1, 'КиТ', 55)
+            self.assertEqual(send.call_count, 2)
+        with mock.patch.object(bot, 'chat_id', return_value=55), mock.patch.object(bot, 'tg_send'):
+            bot.handle_update({'message': {'chat': {'type': 'private', 'id': 55},
+                                          'text': '/sent 1 101 17'}})
+        with bot.db() as c:
+            self.assertEqual(c.execute('SELECT count(*) FROM sending').fetchone()[0], 0)
+            self.assertEqual(c.execute('SELECT message_id FROM orders ORDER BY order_id').fetchall(),
+                             [(17,), (2,)])
+            self.assertEqual(c.execute('SELECT old_status,new_status FROM status_events').fetchall(),
+                             [(1, 2)])
+
+    def test_menu_displays_delivery_time_and_configured_interval(self):
+        self.add_existing(status=2)
+        with mock.patch.object(bot, 'POLL_SECONDS', 60):
+            home, _ = bot.menu_home()
+        self.assertIn('60 сек.', home)
+        self.assertIn('Ждут принятия', home)
+        self.assertIn('Доставка с', bot.menu_section('a')[0])
+
     def test_migration_keeps_existing_orders(self):
         with bot.db() as conn:
             conn.execute('DROP TABLE orders')
@@ -117,6 +143,8 @@ class OrderTrackerTests(unittest.TestCase):
             bot.deliver_shop_updates(1, 'КиТ', -10001)
         with bot.db() as conn:
             self.assertEqual(conn.execute('SELECT delivered FROM status_events').fetchone()[0], 0)
+        with bot.db() as conn:
+            conn.execute('UPDATE orders SET retry_at=0')
         with mock.patch.object(bot, 'tg_edit', return_value={}), mock.patch.object(
                 bot, 'tg_send', return_value={'message_id': 2}):
             bot.deliver_shop_updates(1, 'КиТ', -10001)
