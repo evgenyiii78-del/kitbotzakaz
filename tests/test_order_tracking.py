@@ -59,7 +59,9 @@ class OrderTrackerTests(unittest.TestCase):
         self.assertEqual(edit.call_count, 1)
         self.assertEqual(send.call_count, 1)
         self.assertIn('Принят', edit.call_args.args[2])
-        self.assertIn('Новый', send.call_args.args[1])
+        self.assertIn('Принят', send.call_args.args[1])
+        self.assertNotIn('Новый', send.call_args.args[1])
+        self.assertNotIn('Предыдущий статус', send.call_args.args[1])
         with bot.db() as conn:
             self.assertEqual(conn.execute('SELECT delivered FROM status_events').fetchone()[0], 1)
 
@@ -249,6 +251,63 @@ class OrderTrackerTests(unittest.TestCase):
                          ['setMyCommands', 'setChatMenuButton'])
         commands = api.call_args_list[0].args[1]['commands']
         self.assertIn('menu', [c['command'] for c in commands])
+
+
+    def test_order_contact_fields(self):
+        item = order(status=2)
+        item['user'] = {'phone': '+7 900 000 00 01'}
+        item['recipient'] = {'phone': '+7 900 000 00 02'}
+        card = bot.format_order(item, 'КиТ')
+        self.assertIn('Заказчик: +7 900 000 00 01', card)
+        self.assertIn('Получатель: +7 900 000 00 02', card)
+        item['user'] = None
+        item['recipient'] = {'phone': ''}
+        self.assertEqual(bot.format_order(item, 'КиТ').count('не передан Flowwow'), 2)
+
+    def test_live_accepted_filter_uses_no_date_and_orders_by_delivery(self):
+        first = order(102, 2)
+        second = order(101, 5)
+        first['deliveryDateFrom'] += 86400
+        with mock.patch.object(bot, 'fetch_shops', return_value={1: 'КиТ'}), mock.patch.object(
+                bot, 'fetch_orders', side_effect=[[first, order(103, 4)], [second]]) as fetch:
+            rows = bot.fetch_accepted_orders()
+        self.assertEqual(fetch.call_args_list, [mock.call(1, status=2), mock.call(1, status=5)])
+        self.assertEqual([o['id'] for _, o in rows], [101, 102])
+
+    def test_accepted_filter_is_sent_to_flowwow(self):
+        with mock.patch.object(bot, 'flowwow', return_value={'items': [order(status=2)], 'total': 1}) as api:
+            self.assertEqual(len(bot.fetch_orders(1, status=2)), 1)
+        self.assertEqual(api.call_args.kwargs['params'], {'shopId': 1, 'limit': 100, 'status': 2})
+
+    def test_accepted_all_messages_are_not_truncated(self):
+        rows = [('КиТ', order(i, 2)) for i in range(100, 200)]
+        messages = bot.accepted_messages(rows)
+        self.assertGreater(len(messages), 1)
+        for message in messages:
+            self.assertLessEqual(len(message.encode('utf-16-le')) // 2, 3500)
+        body = '\n'.join(messages)
+        for i in range(100, 200):
+            self.assertIn(f'№{i}</b>', body)
+
+    def test_accepted_command_authorized_group(self):
+        bot.put_config('notify_chat_id', -10011)
+        msg = {'message': {'chat': {'id': -10011, 'type': 'supergroup'},
+                           'from': {'id': 55}, 'text': '/accepted@zakazKiT_bot'}}
+        with mock.patch.object(bot, 'chat_id', return_value=55), mock.patch.object(
+                bot, 'fetch_accepted_orders', return_value=[('КиТ', order(status=2))]) as fetch, mock.patch.object(
+                bot, 'tg_send') as send:
+            bot.handle_update(msg)
+            fetch.assert_called_once()
+            self.assertIn('№101', send.call_args.args[1])
+            msg['message']['from']['id'] = 99
+            bot.handle_update(msg)
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_accepted_api_failure_does_not_claim_empty_list(self):
+        with mock.patch.object(bot, 'fetch_accepted_orders', side_effect=RuntimeError), mock.patch.object(
+                bot, 'tg_send') as send:
+            bot.send_accepted_orders(55)
+        self.assertIn('Не удалось', send.call_args.args[1])
 
 
 if __name__ == '__main__':

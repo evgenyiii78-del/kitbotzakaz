@@ -178,8 +178,12 @@ def _order_ids(orders):
     return tuple(str(x.get('id')) for x in orders)
 
 
-def fetch_orders(shop, created_date):
-    params = {'shopId': shop, 'createdDate': created_date, 'limit': 100}
+def fetch_orders(shop, created_date=None, *, status=None):
+    params = {'shopId': shop, 'limit': 100}
+    if created_date is not None:
+        params['createdDate'] = created_date
+    if status is not None:
+        params['status'] = status
     data = flowwow('GET', '/apiseller/orders/list', params=params)
     first = data.get('items')
     if not isinstance(first, list):
@@ -206,8 +210,8 @@ def fetch_orders(shop, created_date):
         result.extend(entries)
         if len(result) >= total:
             break
-    if len(result) < total:
-        raise ValueError(f'Flowwow order pages incomplete: {len(result)}/{total}')
+    if len(set(_order_ids(result))) < total:
+        raise ValueError(f'Flowwow order pages incomplete or repeated: {len(set(_order_ids(result)))}/{total}')
     return result
 
 
@@ -265,6 +269,11 @@ def format_order(order, shop_name, *, title='🔔 <b>Новый заказ Floww
         if order.get('deliveryDateTo') and order['deliveryDateTo'] != order['deliveryDateFrom']:
             delivery += ' — ' + local_timestamp(order.get('deliveryDateTo'))
         lines.append(f'🚚 Доставка: {esc(delivery)} (МСК)')
+    for label, key in [('Заказчик', 'user'), ('Получатель', 'recipient')]:
+        contact = order.get(key)
+        phone = contact.get('phone') if isinstance(contact, dict) else None
+        phone = phone.strip() if isinstance(phone, str) else ''
+        lines.append(f'📞 {label}: {esc(phone or "не передан Flowwow")}')
     products = order.get('products') or []
     total = Decimal('0')
     currency = 'RUB'
@@ -464,12 +473,12 @@ def deliver_shop_updates(shop_id, name, destination):
             if mid is None or chat != destination:
                 tracked_send(shop_id, oid, 'card', destination, card)
             with db() as c:
-                events = c.execute("""SELECT event_id,old_status,new_status FROM status_events
+                events = c.execute("""SELECT event_id,new_status FROM status_events
                         WHERE shop_id=? AND order_id=? AND delivered=0 ORDER BY event_id""",
                                    (shop_id, oid)).fetchall()
-            for event_id, old, new in events:
+            for event_id, new in events:
                 note = (f'<b>{esc(status_label(new))}</b> · заказ №{oid}\n'
-                        f'🏪 {esc(name)}\nПредыдущий статус: {esc(status_label(old))}')
+                        f'🏪 {esc(name)}')
                 tracked_send(shop_id, oid, str(event_id), destination, note)
             with db() as c:
                 c.execute('UPDATE orders SET failures=0,retry_at=0 WHERE shop_id=? AND order_id=?',
@@ -544,6 +553,70 @@ MENU_CATEGORIES = {
 MENU_PAGE_SIZE = 6
 
 
+def fetch_accepted_orders():
+    """Read current accepted and photo-before-delivery orders, without a date limit."""
+    items = {}
+    for shop_id, name in fetch_shops().items():
+        for code in MENU_CATEGORIES['a'][1]:
+            for order in fetch_orders(shop_id, status=code):
+                if not isinstance(order, dict) or order.get('id') is None:
+                    raise ValueError('Flowwow returned an order without ID')
+                if status_value(order) in MENU_CATEGORIES['a'][1]:
+                    items[(shop_id, int(order['id']))] = (name, order)
+
+    def sort_key(item):
+        order = item[1][1]
+        try:
+            stamp = int(order.get('deliveryDateFrom') or 0)
+            if stamp > 10**11:
+                stamp //= 1000
+        except (ValueError, TypeError, OverflowError):
+            stamp = 0
+        return (stamp if stamp > 0 else float('inf'), item[0])
+
+    return [value for _, value in sorted(items.items(), key=sort_key)]
+
+
+def accepted_messages(rows):
+    """Produce all list entries, splitting safely at order boundaries."""
+    header = f'✅ <b>Принятые заказы Flowwow · {len(rows)}</b>\nВключая фото до доставки. Ближайшая доставка — первой.'
+    if not rows:
+        return [header + '\n\nПринятых заказов нет.']
+    messages = []
+    body = header
+    for name, order in rows:
+        products = order.get('products') or []
+        product_names = []
+        for product in products:
+            if isinstance(product, dict):
+                product_names.append(f'{str(product.get("name") or "Товар")[:100]} × {str(product.get("count", 1))[:12]}')
+        product_text = ', '.join(product_names)[:240] or 'Товар не указан'
+        delivery = local_timestamp(order.get('deliveryDateFrom'))
+        if order.get('deliveryDateTo') and order['deliveryDateTo'] != order.get('deliveryDateFrom'):
+            delivery += ' — ' + local_timestamp(order['deliveryDateTo'])
+        entry = (f'\n\n<b>№{esc(order["id"])}</b> · {esc(status_label(status_value(order)))}'
+                 f'\n🏪 {esc(str(name)[:80])}\n🍰 {esc(product_text)}'
+                 f'\n🚚 {esc(delivery)} (МСК)')
+        if len((body + entry).encode('utf-16-le')) // 2 > 3500:
+            messages.append(body)
+            body = '✅ <b>Принятые заказы · продолжение</b>'
+        body += entry
+    messages.append(body)
+    return messages
+
+
+def send_accepted_orders(destination):
+    try:
+        rows = fetch_accepted_orders()
+        messages = accepted_messages(rows)
+    except Exception as exc:
+        LOG.warning('Cannot load accepted orders: %s', type(exc).__name__)
+        tg_send(destination, '⚠️ Не удалось получить полный список принятых заказов Flowwow. Повторите /accepted позже.')
+        return
+    for body in messages:
+        tg_send(destination, body)
+
+
 def menu_button(label, data):
     return {'text': label, 'callback_data': data}
 
@@ -601,6 +674,7 @@ def menu_home():
          menu_button(f'📦 Другие · {counts["o"]}', 'km:o:0')],
         [menu_button('🕒 Последний заказ', 'km:l'),
          menu_button('📊 Статистика', 'km:s')],
+        [menu_button('📋 Все принятые из Flowwow', 'km:allaccepted')],
         [menu_button('🔄 Обновить список', 'km:h')]
     ]}
     return body, markup
@@ -639,6 +713,8 @@ def menu_section(category, requested_page=0):
         if page + 1 < pages:
             paging.append(menu_button('Далее ▶️', f'km:{category}:{page + 1}'))
         keyboard.append(paging)
+    if category == 'a':
+        keyboard.append([menu_button('📋 Все принятые из Flowwow', 'km:allaccepted')])
     keyboard.append([menu_button('🏠 Главное меню', 'km:h'),
                      menu_button('🔄 Обновить', f'km:{category}:{page}')])
     return '\n'.join(lines), {'inline_keyboard': keyboard}
@@ -729,6 +805,9 @@ def handle_callback(call):
         tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
         return
     tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
+    if data == 'km:allaccepted':
+        send_accepted_orders(ident)
+        return
     body, markup = render_menu_callback(data)
     if message_id is not None:
         tg_edit(ident, message_id, body, reply_markup=markup)
@@ -871,8 +950,10 @@ def handle_update(update):
     if action == '/menu':
         body, markup = menu_home()
         tg_send(ident, body, reply_markup=markup)
-    elif action in ('/new', '/accepted', '/delivery', '/completed', '/pickup', '/other'):
-        category = {'/new': 'n', '/accepted': 'a', '/delivery': 'd',
+    elif action == '/accepted':
+        send_accepted_orders(ident)
+    elif action in ('/new', '/delivery', '/completed', '/pickup', '/other'):
+        category = {'/new': 'n', '/delivery': 'd',
                     '/completed': 'c', '/pickup': 'p', '/other': 'o'}[action]
         body, markup = menu_section(category)
         tg_send(ident, body, reply_markup=markup)
@@ -905,12 +986,12 @@ def handle_update(update):
         demo['status'] = 2
         tg_edit(ident, int(result['message_id']), format_order(demo, 'Кондитерская КиТ', title=title))
         tg_send(ident, '🧪 <b>Тест смены статуса</b>\n'
-                       '🆕 Новый → ✅ Принят\n'
+                       '✅ Принят\n'
                        'Это демонстрация без запросов на изменение заказов Flowwow.')
     elif action == '/test':
         tg_send(ident, '🔔 Тестовое уведомление @zakazKiT_bot — Telegram подключён.')
     elif action == '/help':
-        tg_send(ident, '/menu — открыть меню с кнопками\n/new — новые\n/accepted — принятые\n/delivery — на доставке\n/completed — завершённые\n/stats — сводка\n/last — показать последний сохранённый заказ\n'
+        tg_send(ident, '/menu — открыть меню с кнопками\n/new — новые\n/accepted — все принятые из Flowwow\n/delivery — на доставке\n/completed — завершённые\n/stats — сводка\n/last — показать последний сохранённый заказ\n'
                        '/status — состояние\n/test — проверить доставку\n/teststatus — тест редактирования карточки\n'
                        '/bindgroup — привязать группу (от владельца, в группе)\n'
                        '/unbindgroup — отвязать группу (от владельца, в группе)\n'
