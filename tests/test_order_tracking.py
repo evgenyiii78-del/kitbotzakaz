@@ -262,7 +262,7 @@ class OrderTrackerTests(unittest.TestCase):
         self.assertIn('km:phone:u:1:101', str(bot.photo_keyboard(1, 101)))
         self.assertIn('km:phone:r:1:101', str(bot.photo_keyboard(1, 101)))
 
-    def test_phone_request_fresh_private_only(self):
+    def test_phone_request_fresh_bound_group_only(self):
         self.add_existing(status=2)
         bot.put_config('notify_chat_id', -10011)
         item = order(status=2)
@@ -274,7 +274,8 @@ class OrderTrackerTests(unittest.TestCase):
                 bot, 'tg_call'), mock.patch.object(bot, 'tg_send') as send:
             bot.handle_callback(query)
             fetch.assert_called_once_with(1, 101)
-            self.assertEqual(send.call_args.args[0], 55)
+            self.assertEqual(send.call_args.args[0], -10011)
+            self.assertEqual(send.call_args.kwargs['reply_to'], 7)
             self.assertIn('+7 900 000 00 01', send.call_args.args[1])
             query['from']['id'] = 99
             bot.handle_callback(query)

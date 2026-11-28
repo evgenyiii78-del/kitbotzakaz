@@ -151,11 +151,13 @@ def tg_card_call(method, payload):
         raise
 
 
-def tg_send(destination, body, *, reply_markup=None):
+def tg_send(destination, body, *, reply_markup=None, reply_to=None):
     payload = {'chat_id': destination, 'text': body[:4000],
                'parse_mode': 'HTML', 'link_preview_options': card_preview_options(body[:4000])}
     if reply_markup is not None:
         payload['reply_markup'] = reply_markup
+    if reply_to is not None:
+        payload['reply_parameters'] = {'message_id': reply_to, 'allow_sending_without_reply': True}
     return tg_card_call('sendMessage', payload)
 
 
@@ -556,29 +558,33 @@ def photo_keyboard(shop, oid):
     ]}
 
 
-def request_order_phone(owner, shop, oid, role):
+def request_order_phone(destination, shop, oid, role, *, reply_to=None):
     # Only a fresh official API response is used; never reveal a cached number.
     with db() as c:
         row = c.execute('SELECT 1 FROM orders WHERE shop_id=? AND order_id=? AND archived=0',
                         (shop, oid)).fetchone()
     if row is None:
-        tg_send(owner, 'Заказ не найден или уже архивирован.')
+        tg_send(destination, 'Заказ не найден или уже архивирован.')
         return
     key, label = {'u': ('user', 'Заказчик'), 'r': ('recipient', 'Получатель')}[role]
     try:
         order = fetch_order_detail(shop, oid)
     except Exception as exc:
         LOG.warning('Phone request failed for %s/%s: %s', shop, oid, type(exc).__name__)
-        tg_send(owner, f'⚠️ Заказ №{oid}: не удалось запросить телефон в Flowwow. Повторите позже.')
+        tg_send(destination, f'⚠️ Заказ №{oid}: не удалось запросить телефон в Flowwow. Повторите позже.')
         return
     contact = order.get(key)
     phone = contact.get('phone') if isinstance(contact, dict) else None
     phone = phone.strip() if isinstance(phone, str) else ''
-    # Do not send client contacts to the shared group or include them in logs.
+    # Caller has verified owner and the registered chat. Never log contacts.
     result = (f'📞 <b>Заказ №{oid}</b>\n{label}: {esc(phone)}' if phone else
               f'📞 <b>Заказ №{oid}</b>\n{label}: Flowwow не передал номер через API. '
               'Проверьте номер в личном кабинете Flowwow.')
-    tg_send(owner, result)
+    sent = tg_send(destination, result, reply_to=reply_to)
+    if isinstance(sent, dict) and sent.get('message_id') is not None:
+        with db() as c:
+            c.execute("""INSERT OR IGNORE INTO order_messages(shop,oid,destination,mid,kind)
+                         VALUES(?,?,?,?,'text')""", (shop, oid, destination, int(sent['message_id'])))
 
 
 def send_order_photos(shop, oid, destination, order, *, automatic=False):
@@ -1046,8 +1052,8 @@ def handle_callback(call):
         parts = data.split(':')
         if len(parts) == 5 and parts[2] in ('u', 'r') and all(p.isdecimal() for p in parts[3:]):
             tg_call('answerCallbackQuery', {'callback_query_id': call['id'],
-                    'text': 'Запрашиваю номер. Ответ придёт в личный чат.'}, timeout=10)
-            request_order_phone(owner, int(parts[3]), int(parts[4]), parts[2])
+                    'text': 'Запрашиваю номер Flowwow…'}, timeout=10)
+            request_order_phone(ident, int(parts[3]), int(parts[4]), parts[2], reply_to=message_id)
         else:
             tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
         return
