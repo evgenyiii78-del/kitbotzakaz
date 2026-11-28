@@ -8,6 +8,7 @@ import html
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -128,22 +129,44 @@ def tg_call(method, payload, timeout=20):
     return content['result']
 
 
+def card_preview_options(body):
+    # Only the generated catalog link is eligible for preview, never user comments.
+    match = re.search(r'^📷 <a href="([^"]+)">Фото товара</a>', body, re.MULTILINE)
+    url = html.unescape(match.group(1)) if match else None
+    if valid_photo_url(url):
+        return {'url': url, 'prefer_small_media': True, 'show_above_text': False}
+    return {'is_disabled': True}
+
+
+def tg_card_call(method, payload):
+    try:
+        return tg_call(method, payload, timeout=15)
+    except requests.HTTPError as exc:
+        # A definite HTTP 400 preview error means no message was sent.
+        if (exc.response is not None and exc.response.status_code == 400
+                and 'url' in payload.get('link_preview_options', {})
+                and 'preview' in exc.response.text.lower()):
+            payload = {**payload, 'link_preview_options': {'is_disabled': True}}
+            return tg_call(method, payload, timeout=15)
+        raise
+
+
 def tg_send(destination, body, *, reply_markup=None):
     payload = {'chat_id': destination, 'text': body[:4000],
-               'parse_mode': 'HTML', 'disable_web_page_preview': True}
+               'parse_mode': 'HTML', 'link_preview_options': card_preview_options(body[:4000])}
     if reply_markup is not None:
         payload['reply_markup'] = reply_markup
-    return tg_call('sendMessage', payload, timeout=15)
+    return tg_card_call('sendMessage', payload)
 
 
 def tg_edit(destination, message_id, body, *, reply_markup=None):
     try:
         payload = {'chat_id': destination, 'message_id': message_id,
                    'text': body[:4000], 'parse_mode': 'HTML',
-                   'disable_web_page_preview': True}
+                   'link_preview_options': card_preview_options(body[:4000])}
         if reply_markup is not None:
             payload['reply_markup'] = reply_markup
-        return tg_call('editMessageText', payload, timeout=15)
+        return tg_card_call('editMessageText', payload)
     except requests.HTTPError as exc:
         message = exc.response.text.lower() if exc.response is not None else ''
         if 'message is not modified' in message:
@@ -288,11 +311,12 @@ def format_order(order, shop_name, *, title='🔔 <b>Новый заказ Floww
         if order.get('deliveryDateTo') and order['deliveryDateTo'] != order['deliveryDateFrom']:
             delivery += ' — ' + local_timestamp(order.get('deliveryDateTo'))
         lines.append(f'🚚 Доставка: {esc(delivery)} (МСК)')
-    for label, key in [('Заказчик', 'user'), ('Получатель', 'recipient')]:
-        contact = order.get(key)
-        phone = contact.get('phone') if isinstance(contact, dict) else None
-        phone = phone.strip() if isinstance(phone, str) else ''
-        lines.append(f'📞 {label}: {esc(phone or "не передан Flowwow")}')
+    photos = order_photos(order)
+    if photos:
+        url = html.escape(photos[0][0], quote=True)
+        lines.append(f'📷 <a href="{url}">Фото товара</a>')
+        for idx, (other, _) in enumerate(photos[1:], 2):
+            lines.append(f'📷 <a href="{html.escape(other, quote=True)}">Фото товара {idx}</a>')
     products = order.get('products') or []
     total = Decimal('0')
     currency = 'RUB'
@@ -510,7 +534,36 @@ def order_photos(order, *, include_delivery=False):
 
 
 def photo_keyboard(shop, oid):
-    return {'inline_keyboard': [[menu_button('📷 Фото товара', f'km:photo:{shop}:{oid}')]]}
+    # Keep the helper name for compatibility with existing card/menu callers.
+    return {'inline_keyboard': [
+        [menu_button('📞 Телефон заказчика', f'km:phone:u:{shop}:{oid}')],
+        [menu_button('📞 Телефон получателя', f'km:phone:r:{shop}:{oid}')]
+    ]}
+
+
+def request_order_phone(owner, shop, oid, role):
+    # Only a fresh official API response is used; never reveal a cached number.
+    with db() as c:
+        row = c.execute('SELECT 1 FROM orders WHERE shop_id=? AND order_id=? AND archived=0',
+                        (shop, oid)).fetchone()
+    if row is None:
+        tg_send(owner, 'Заказ не найден или уже архивирован.')
+        return
+    key, label = {'u': ('user', 'Заказчик'), 'r': ('recipient', 'Получатель')}[role]
+    try:
+        order = fetch_order_detail(shop, oid)
+    except Exception as exc:
+        LOG.warning('Phone request failed for %s/%s: %s', shop, oid, type(exc).__name__)
+        tg_send(owner, f'⚠️ Заказ №{oid}: не удалось запросить телефон в Flowwow. Повторите позже.')
+        return
+    contact = order.get(key)
+    phone = contact.get('phone') if isinstance(contact, dict) else None
+    phone = phone.strip() if isinstance(phone, str) else ''
+    # Do not send client contacts to the shared group or include them in logs.
+    result = (f'📞 <b>Заказ №{oid}</b>\n{label}: {esc(phone)}' if phone else
+              f'📞 <b>Заказ №{oid}</b>\n{label}: Flowwow не передал номер через API. '
+              'Проверьте номер в личном кабинете Flowwow.')
+    tg_send(owner, result)
 
 
 def send_order_photos(shop, oid, destination, order, *, automatic=False):
@@ -640,7 +693,6 @@ def deliver_shop_updates(shop_id, name, destination):
                         raise
                     mid = None
             if mid is None or chat != destination:
-                send_order_photos(shop_id, oid, destination, payload, automatic=True)
                 tracked_send(shop_id, oid, 'card', destination, card, reply_markup=photo_keyboard(shop_id, oid))
             with db() as c:
                 events = c.execute("""SELECT event_id,new_status FROM status_events
@@ -974,6 +1026,15 @@ def handle_callback(call):
         return
     if not data.startswith('km:'):
         tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
+        return
+    if data.startswith('km:phone:'):
+        parts = data.split(':')
+        if len(parts) == 5 and parts[2] in ('u', 'r') and all(p.isdecimal() for p in parts[3:]):
+            tg_call('answerCallbackQuery', {'callback_query_id': call['id'],
+                    'text': 'Запрашиваю номер. Ответ придёт в личный чат.'}, timeout=10)
+            request_order_phone(owner, int(parts[3]), int(parts[4]), parts[2])
+        else:
+            tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
         return
     tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
     if data == 'km:allaccepted':

@@ -258,11 +258,34 @@ class OrderTrackerTests(unittest.TestCase):
         item['user'] = {'phone': '+7 900 000 00 01'}
         item['recipient'] = {'phone': '+7 900 000 00 02'}
         card = bot.format_order(item, 'КиТ')
-        self.assertIn('Заказчик: +7 900 000 00 01', card)
-        self.assertIn('Получатель: +7 900 000 00 02', card)
-        item['user'] = None
-        item['recipient'] = {'phone': ''}
-        self.assertEqual(bot.format_order(item, 'КиТ').count('не передан Flowwow'), 2)
+        self.assertNotIn('+7 900', card)
+        self.assertIn('km:phone:u:1:101', str(bot.photo_keyboard(1, 101)))
+        self.assertIn('km:phone:r:1:101', str(bot.photo_keyboard(1, 101)))
+
+    def test_phone_request_fresh_private_only(self):
+        self.add_existing(status=2)
+        bot.put_config('notify_chat_id', -10011)
+        item = order(status=2)
+        item['user'] = {'phone': '+7 900 000 00 01'}
+        query = {'id': 'phone', 'data': 'km:phone:u:1:101', 'from': {'id': 55},
+                 'message': {'chat': {'id': -10011, 'type': 'supergroup'}, 'message_id': 7}}
+        with mock.patch.object(bot, 'chat_id', return_value=55), mock.patch.object(
+                bot, 'fetch_order_detail', return_value=item) as fetch, mock.patch.object(
+                bot, 'tg_call'), mock.patch.object(bot, 'tg_send') as send:
+            bot.handle_callback(query)
+            fetch.assert_called_once_with(1, 101)
+            self.assertEqual(send.call_args.args[0], 55)
+            self.assertIn('+7 900 000 00 01', send.call_args.args[1])
+            query['from']['id'] = 99
+            bot.handle_callback(query)
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_phone_unavailable_does_not_use_cached_number(self):
+        self.add_existing(status=2)
+        with mock.patch.object(bot, 'fetch_order_detail', return_value=order(status=2)), mock.patch.object(
+                bot, 'tg_send') as send:
+            bot.request_order_phone(55, 1, 101, 'r')
+        self.assertIn('Flowwow не передал номер', send.call_args.args[1])
 
     def test_live_accepted_filter_uses_no_date_and_orders_by_delivery(self):
         first = order(102, 2)
@@ -310,18 +333,22 @@ class OrderTrackerTests(unittest.TestCase):
         self.assertIn('Не удалось', send.call_args.args[1])
 
 
-    def test_catalog_photos_sent_once_and_card_remains_editable(self):
+    def test_catalog_preview_in_card_and_no_separate_photo(self):
         item = order(status=1)
-        item['products'][0]['images'] = ['https://example.com/a.jpg', 'https://example.com/alternate.jpg']
+        item['products'][0]['images'] = ['https://example.com/a.jpg']
         item['products'].append({'name': 'Второй торт', 'images': ['https://example.com/b.jpg']})
         bot.sync_shop_orders(1, {101: item})
-        with mock.patch.object(bot, 'tg_call', side_effect=[{'message_id': 11}, {'message_id': 12}]) as api, mock.patch.object(
+        with mock.patch.object(bot, 'tg_call') as api, mock.patch.object(
                 bot, 'tg_send', return_value={'message_id': 13}) as send:
             bot.deliver_shop_updates(1, 'КиТ', 55)
             bot.deliver_shop_updates(1, 'КиТ', 55)
-        self.assertEqual([x.args[0] for x in api.call_args_list], ['sendPhoto', 'sendPhoto'])
-        self.assertEqual(send.call_count, 1)
-        self.assertIn('km:photo:1:101', str(send.call_args.kwargs['reply_markup']))
+        api.assert_not_called()
+        send.assert_called_once()
+        card = send.call_args.args[1]
+        self.assertIn('https://example.com/b.jpg', card)
+        self.assertEqual(bot.card_preview_options(card),
+                         {'url': 'https://example.com/a.jpg', 'prefer_small_media': True, 'show_above_text': False})
+        self.assertIn('km:phone:u:1:101', str(send.call_args.kwargs['reply_markup']))
         item['status'] = 2
         bot.sync_shop_orders(1, {101: item})
         with mock.patch.object(bot, 'tg_call') as api, mock.patch.object(bot, 'tg_edit') as edit, mock.patch.object(
@@ -329,19 +356,16 @@ class OrderTrackerTests(unittest.TestCase):
             bot.deliver_shop_updates(1, 'КиТ', 55)
         api.assert_not_called()
         edit.assert_called_once()
-        with bot.db() as c:
-            self.assertEqual(c.execute('SELECT COUNT(*) FROM order_messages').fetchone()[0], 4)
+        self.assertIn('https://example.com/a.jpg', edit.call_args.args[2])
 
-    def test_photo_failure_does_not_block_text_card(self):
+    def test_preview_options_sent_and_no_photo_fallback(self):
         item = order()
         item['products'][0]['images'] = ['https://example.com/a.jpg']
-        bot.sync_shop_orders(1, {101: item})
-        with mock.patch.object(bot, 'tg_call', side_effect=TimeoutError), mock.patch.object(
-                bot, 'tg_send', return_value={'message_id': 13}) as send:
-            bot.deliver_shop_updates(1, 'КиТ', 55)
-        send.assert_called_once()
-        with bot.db() as c:
-            self.assertEqual(c.execute('SELECT notified FROM orders').fetchone()[0], 1)
+        with mock.patch.object(bot, 'tg_call', return_value={'message_id': 13}) as api:
+            bot.tg_send(55, bot.format_order(item, 'КиТ'))
+            self.assertTrue(api.call_args.args[1]['link_preview_options']['prefer_small_media'])
+            bot.tg_send(55, bot.format_order(order(), 'КиТ'))
+            self.assertEqual(api.call_args.args[1]['link_preview_options'], {'is_disabled': True})
 
     def test_manual_photos_include_delivery_images(self):
         item = order(status=2)
