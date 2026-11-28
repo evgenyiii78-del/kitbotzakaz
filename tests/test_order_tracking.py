@@ -358,6 +358,26 @@ class OrderTrackerTests(unittest.TestCase):
         edit.assert_called_once()
         self.assertIn('https://example.com/a.jpg', edit.call_args.args[2])
 
+    def test_compact_delivery_same_day_and_overnight(self):
+        first = int(bot.datetime(2026, 11, 29, 18, 30, tzinfo=bot.MOSCOW).timestamp())
+        last = int(bot.datetime(2026, 11, 29, 20, 30, tzinfo=bot.MOSCOW).timestamp())
+        overnight = int(bot.datetime(2026, 11, 30, 1, 30, tzinfo=bot.MOSCOW).timestamp())
+        self.assertEqual(bot.compact_delivery(first, last), '29.11.2026 · 18:30–20:30')
+        self.assertEqual(bot.compact_delivery(first, overnight), '29.11.2026 18:30 — 30.11.2026 01:30')
+
+    def test_compact_card_keeps_details_and_photo_links(self):
+        item = order(status=2)
+        item['products'][0]['images'] = ['https://example.com/a.jpg']
+        item['products'].append({'name': 'Открытка', 'images': ['https://example.com/b.jpg']})
+        item['shopAdditionalInfo'] = 'Фото клиента'
+        item['message'] = 'Для мамы'
+        card = bot.format_order(item, 'КиТ')
+        self.assertIn('🏪 КиТ · <b>✅ Принят</b>', card)
+        self.assertIn('Фото клиента', card)
+        self.assertIn('Для мамы', card)
+        self.assertIn('Фото товара</a> · <a href="https://example.com/b.jpg">2</a>', card)
+        self.assertEqual(bot.card_preview_options(card)['url'], 'https://example.com/a.jpg')
+
     def test_preview_options_sent_and_no_photo_fallback(self):
         item = order()
         item['products'][0]['images'] = ['https://example.com/a.jpg']

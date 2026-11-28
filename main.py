@@ -298,25 +298,30 @@ def status_label(code):
     return STATUS_LABELS.get(code, f'Статус №{code}' if code is not None else 'Неизвестен')
 
 
+def compact_delivery(start, end=None):
+    first = local_timestamp(start)
+    if not end or end == start:
+        return first
+    last = local_timestamp(end)
+    if first != 'не указано' and last != 'не указано':
+        day, clock = first.split(' ', 1)
+        last_day, last_clock = last.split(' ', 1)
+        if day == last_day:
+            return f'{day} · {clock}–{last_clock}'
+    return f'{first} — {last}'
+
+
 def format_order(order, shop_name, *, title='🔔 <b>Новый заказ Flowwow!</b>'):
     order_id = order.get('id', '—')
-    lines = [title, '',
-             f'<b>Заказ № {esc(order_id)}</b>',
-             f'🏪 Магазин: {esc(shop_name)}',
-             f'🕒 Создан: {esc(local_timestamp(order.get("createdDate")))} (МСК)']
+    lines = [title, f'<b>Заказ № {esc(order_id)}</b>']
+    summary = f'🏪 {esc(shop_name)}'
     if order.get('status') is not None:
-        lines.append(f'📌 Статус: <b>{esc(status_label(status_value(order)))}</b>')
+        summary += f' · <b>{esc(status_label(status_value(order)))}</b>'
+    lines.append(summary)
+    lines.append(f'🕒 Создан: {esc(local_timestamp(order.get("createdDate")))}')
     if order.get('deliveryDateFrom'):
-        delivery = local_timestamp(order.get('deliveryDateFrom'))
-        if order.get('deliveryDateTo') and order['deliveryDateTo'] != order['deliveryDateFrom']:
-            delivery += ' — ' + local_timestamp(order.get('deliveryDateTo'))
-        lines.append(f'🚚 Доставка: {esc(delivery)} (МСК)')
-    photos = order_photos(order)
-    if photos:
-        url = html.escape(photos[0][0], quote=True)
-        lines.append(f'📷 <a href="{url}">Фото товара</a>')
-        for idx, (other, _) in enumerate(photos[1:], 2):
-            lines.append(f'📷 <a href="{html.escape(other, quote=True)}">Фото товара {idx}</a>')
+        delivery = compact_delivery(order['deliveryDateFrom'], order.get('deliveryDateTo'))
+        lines.append(f'🚚 <b>Доставка: {esc(delivery)}</b> (МСК)')
     products = order.get('products') or []
     total = Decimal('0')
     currency = 'RUB'
@@ -336,11 +341,21 @@ def format_order(order, shop_name, *, title='🔔 <b>Новый заказ Floww
                     lines.append('    ' + esc(str(prop.get('propertyTitle') or 'Опция') + ': ' + str(prop['valueTitle'])))
         amount = f'{total:,.2f}'.replace(',', ' ').replace('.', ',')
         sign = {'RUB': '₽', 'EUR': '€', 'USD': '$'}.get(currency, currency)
-        lines.append(f'💰 Сумма товаров: <b>{esc(amount)} {esc(sign)}</b>')
-    for title, key in [('Адрес', 'address'), ('Комментарий', 'comment'),
-                       ('Для магазина', 'shopAdditionalInfo'), ('Текст открытки', 'message')]:
+        lines.append(f'💰 <b>{esc(amount)} {esc(sign)}</b> · товары')
+    details = []
+    for label, key in [('📍 Адрес', 'address'), ('💬 Комментарий', 'comment'),
+                       ('📝 Для магазина', 'shopAdditionalInfo'), ('💌 Текст открытки', 'message')]:
         if order.get(key):
-            lines.append(f'{esc(title)}: {esc(order[key])}')
+            details.append(f'<b>{esc(label)}:</b> {esc(order[key])}')
+    if details:
+        lines.extend(['', *details])
+    photos = order_photos(order)
+    if photos:
+        url = html.escape(photos[0][0], quote=True)
+        links = [f'📷 <a href="{url}">Фото товара</a>']
+        for idx, (other, _) in enumerate(photos[1:], 2):
+            links.append(f'<a href="{html.escape(other, quote=True)}">{idx}</a>')
+        lines.extend(['', ' · '.join(links)])
     return '\n'.join(lines)[:3950]
 
 
