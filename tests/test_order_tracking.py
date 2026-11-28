@@ -212,18 +212,46 @@ class OrderTrackerTests(unittest.TestCase):
             bot.handle_callback(query)
             self.assertIn('№ 432', edit.call_args.args[2])
 
-    def test_menu_callback_denies_other_group_member(self):
+    def test_menu_callback_denies_unrelated_group_member(self):
         self.add_existing(status=2)
         bot.put_config('notify_chat_id', -10011)
         query = {'id': 'callback-2', 'data': 'km:a:0',
                  'from': {'id': 99}, 'message': {'message_id': 7,
-                     'chat': {'id': -10011, 'type': 'supergroup'}}}
+                     'chat': {'id': -10022, 'type': 'supergroup'}}}
         with mock.patch.object(bot, 'chat_id', return_value=55), mock.patch.object(
                 bot, 'tg_call', return_value=True) as send_api, mock.patch.object(
                 bot, 'tg_edit', return_value={}) as edit:
             bot.handle_callback(query)
             edit.assert_not_called()
-            self.assertIn('только владельцу', send_api.call_args.args[1]['text'])
+            self.assertIn('подключённой группе', send_api.call_args.args[1]['text'])
+
+    def test_group_member_can_browse_and_cannot_administer(self):
+        self.add_existing(status=2)
+        bot.put_config('notify_chat_id', -10011)
+        query = {'id': 'callback-member', 'data': 'km:a:0',
+                 'from': {'id': 99}, 'message': {'message_id': 7,
+                     'chat': {'id': -10011, 'type': 'supergroup'}}}
+        msg = {'message': {'chat': {'id': -10011, 'type': 'supergroup'},
+                           'from': {'id': 99}, 'text': '/menu@zakazKiT_bot'}}
+        with mock.patch.object(bot, 'chat_id', return_value=55), mock.patch.object(
+                bot, 'tg_call', return_value=True), mock.patch.object(
+                bot, 'tg_edit') as edit, mock.patch.object(bot, 'tg_send') as send:
+            bot.handle_callback(query)
+            self.assertIn('Принятые', edit.call_args.args[2])
+            bot.handle_update(msg)
+            self.assertIn('inline_keyboard', send.call_args.kwargs['reply_markup'])
+            for command in ('/queue', '/retry 1 101', '/sent 1 101', '/status', '/test', '/teststatus'):
+                msg['message']['text'] = command
+                bot.handle_update(msg)
+                self.assertIn('только владельцу', send.call_args.args[1])
+            for command in ('/unbindgroup', '/bindgroup', '/private'):
+                msg['message']['text'] = command
+                bot.handle_update(msg)
+                self.assertEqual(bot.get_config('notify_chat_id'), '-10011')
+            msg['message']['chat']['id'] = -10022
+            msg['message']['text'] = '/bindgroup'
+            bot.handle_update(msg)
+            self.assertEqual(bot.get_config('notify_chat_id'), '-10011')
 
     def test_menu_command_in_private_chat(self):
         self.add_existing(status=4)
@@ -279,7 +307,13 @@ class OrderTrackerTests(unittest.TestCase):
             self.assertIn('+7 900 000 00 01', send.call_args.args[1])
             query['from']['id'] = 99
             bot.handle_callback(query)
-            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(fetch.call_count, 2)
+            query['message']['chat']['id'] = -10022
+            bot.handle_callback(query)
+            self.assertEqual(fetch.call_count, 2)
+            query['message']['chat'] = {'id': 99, 'type': 'private'}
+            bot.handle_callback(query)
+            self.assertEqual(fetch.call_count, 2)
 
     def test_phone_unavailable_does_not_use_cached_number(self):
         self.add_existing(status=2)
@@ -325,7 +359,13 @@ class OrderTrackerTests(unittest.TestCase):
             self.assertIn('№101', send.call_args.args[1])
             msg['message']['from']['id'] = 99
             bot.handle_update(msg)
-            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(fetch.call_count, 2)
+            msg['message']['chat']['id'] = -10022
+            bot.handle_update(msg)
+            self.assertEqual(fetch.call_count, 2)
+            msg['message']['chat'] = {'id': 99, 'type': 'private'}
+            bot.handle_update(msg)
+            self.assertEqual(fetch.call_count, 2)
 
     def test_accepted_api_failure_does_not_claim_empty_list(self):
         with mock.patch.object(bot, 'fetch_accepted_orders', side_effect=RuntimeError), mock.patch.object(

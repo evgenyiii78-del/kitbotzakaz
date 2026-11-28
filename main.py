@@ -576,7 +576,7 @@ def request_order_phone(destination, shop, oid, role, *, reply_to=None):
     contact = order.get(key)
     phone = contact.get('phone') if isinstance(contact, dict) else None
     phone = phone.strip() if isinstance(phone, str) else ''
-    # Caller has verified owner and the registered chat. Never log contacts.
+    # Caller has verified access to the registered chat. Never log contacts.
     result = (f'📞 <b>Заказ №{oid}</b>\n{label}: {esc(phone)}' if phone else
               f'📞 <b>Заказ №{oid}</b>\n{label}: Flowwow не передал номер через API. '
               'Проверьте номер в личном кабинете Flowwow.')
@@ -1027,6 +1027,16 @@ def render_menu_callback(data):
     return menu_home()
 
 
+GROUP_READ_COMMANDS = frozenset(('/menu', '/new', '/accepted', '/delivery',
+                                '/completed', '/pickup', '/other', '/stats',
+                                '/last', '/help'))
+
+
+def is_bound_group(kind, ident):
+    bound = get_config('notify_chat_id')
+    return kind in ('group', 'supergroup') and bool(bound) and str(ident) == str(bound)
+
+
 def handle_callback(call):
     data = str(call.get('data') or '')
     ident = (call.get('message') or {}).get('chat', {}).get('id')
@@ -1034,15 +1044,15 @@ def handle_callback(call):
     message_id = (call.get('message') or {}).get('message_id')
     user_id = (call.get('from') or {}).get('id')
     owner = chat_id()
-    authorized = owner is not None and user_id == owner and (
-        kind == 'private' and ident == owner or
-        kind in ('group', 'supergroup') and
-        str(ident) == str(get_config('notify_chat_id')))
-    # Only the connected owner can browse orders and details.
+    authorized = owner is not None and user_id is not None and (
+        (kind == 'private' and ident == owner and user_id == owner) or
+        is_bound_group(kind, ident))
+    # Everyone in the registered work group may browse orders and request contacts.
+    # Private access stays owner-only; unrelated groups are never authorized.
     if not authorized:
         tg_call('answerCallbackQuery', {
             'callback_query_id': call['id'],
-            'text': 'Меню заказов доступно только владельцу бота.',
+            'text': 'Меню заказов доступно только в подключённой группе или владельцу.',
             'show_alert': False}, timeout=10)
         return
     if not data.startswith('km:'):
@@ -1134,7 +1144,7 @@ def handle_update(update):
         return
 
     # The group is registered by the previously authenticated owner only.
-    # Other members may see alerts but cannot change routing or request orders.
+    # Group members can browse orders; administrative operations remain owner-only.
     authorized = (kind == 'private' and ident == owner or
                   kind in ('group', 'supergroup') and sender == owner and owner is not None)
 
@@ -1145,7 +1155,7 @@ def handle_update(update):
         put_config('notify_chat_id', ident)
         LOG.info('Notifications routed to a Telegram group')
         tg_send(ident, '✅ Группа подключена! Новые заказы Flowwow будут приходить сюда.\n'
-                       'Управление доступно только владельцу бота.\n'
+                       'Просмотр заказов доступен всем участникам. Настройки — только владельцу.\n'
                        'Отключить: /unbindgroup@zakazKiT_bot')
         if old_group_id and str(old_group_id) != str(ident):
             LOG.info('Previous group was replaced')
@@ -1171,11 +1181,17 @@ def handle_update(update):
                            'затем отправьте от своего аккаунта /bindgroup@zakazKiT_bot.')
         return
 
+    # Never disclose orders in unrelated groups, even when the owner asks there.
+    in_work_group = is_bound_group(kind, ident)
+    if kind in ('group', 'supergroup') and not in_work_group:
+        return
     if not authorized:
-        return
-    # Do not let commands in unrelated groups disclose any order data.
-    if kind in ('group', 'supergroup') and str(ident) != str(get_config('notify_chat_id')):
-        return
+        if owner is None or not in_work_group:
+            return
+        if action not in GROUP_READ_COMMANDS:
+            if action in ('/queue', '/retry', '/sent', '/status', '/test', '/teststatus'):
+                tg_send(ident, 'Эта команда доступна только владельцу бота.')
+            return
     if action == '/queue':
         with send_lock, db() as c:
             rows = c.execute('SELECT shop,oid,action,destination FROM sending ORDER BY shop,oid LIMIT 20').fetchall()
