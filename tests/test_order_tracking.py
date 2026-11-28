@@ -310,5 +310,83 @@ class OrderTrackerTests(unittest.TestCase):
         self.assertIn('Не удалось', send.call_args.args[1])
 
 
+    def test_catalog_photos_sent_once_and_card_remains_editable(self):
+        item = order(status=1)
+        item['products'][0]['images'] = ['https://example.com/a.jpg', 'https://example.com/alternate.jpg']
+        item['products'].append({'name': 'Второй торт', 'images': ['https://example.com/b.jpg']})
+        bot.sync_shop_orders(1, {101: item})
+        with mock.patch.object(bot, 'tg_call', side_effect=[{'message_id': 11}, {'message_id': 12}]) as api, mock.patch.object(
+                bot, 'tg_send', return_value={'message_id': 13}) as send:
+            bot.deliver_shop_updates(1, 'КиТ', 55)
+            bot.deliver_shop_updates(1, 'КиТ', 55)
+        self.assertEqual([x.args[0] for x in api.call_args_list], ['sendPhoto', 'sendPhoto'])
+        self.assertEqual(send.call_count, 1)
+        self.assertIn('km:photo:1:101', str(send.call_args.kwargs['reply_markup']))
+        item['status'] = 2
+        bot.sync_shop_orders(1, {101: item})
+        with mock.patch.object(bot, 'tg_call') as api, mock.patch.object(bot, 'tg_edit') as edit, mock.patch.object(
+                bot, 'tg_send', return_value={'message_id': 14}):
+            bot.deliver_shop_updates(1, 'КиТ', 55)
+        api.assert_not_called()
+        edit.assert_called_once()
+        with bot.db() as c:
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM order_messages').fetchone()[0], 4)
+
+    def test_photo_failure_does_not_block_text_card(self):
+        item = order()
+        item['products'][0]['images'] = ['https://example.com/a.jpg']
+        bot.sync_shop_orders(1, {101: item})
+        with mock.patch.object(bot, 'tg_call', side_effect=TimeoutError), mock.patch.object(
+                bot, 'tg_send', return_value={'message_id': 13}) as send:
+            bot.deliver_shop_updates(1, 'КиТ', 55)
+        send.assert_called_once()
+        with bot.db() as c:
+            self.assertEqual(c.execute('SELECT notified FROM orders').fetchone()[0], 1)
+
+    def test_manual_photos_include_delivery_images(self):
+        item = order(status=2)
+        item['products'][0]['images'] = ['https://example.com/catalog.jpg']
+        item['photoBeforeUrl'] = 'https://example.com/before.jpg'
+        item['photoAfterUrl'] = 'https://example.com/after.jpg'
+        self.assertEqual(len(bot.order_photos(item)), 1)
+        self.assertEqual(len(bot.order_photos(item, include_delivery=True)), 3)
+
+    def test_cleanup_48_hours_and_no_reappearance(self):
+        self.add_existing(status=2, chat=55, mid=10)
+        with mock.patch.object(bot.time, 'time', return_value=100000):
+            bot.sync_shop_orders(1, {101: order(status=3)})
+        with bot.db() as c:
+            c.execute('UPDATE status_events SET delivered=1')
+            c.execute("INSERT INTO order_messages(shop,oid,destination,mid,kind) VALUES(1,101,55,10,'text')")
+        with mock.patch.object(bot, 'tg_call', return_value=True) as api:
+            bot.cleanup_completed_orders(now=100000 + bot.COMPLETED_RETENTION - 1)
+            api.assert_not_called()
+            self.assertEqual(len(bot.stored_orders()), 1)
+            bot.cleanup_completed_orders(now=100000 + bot.COMPLETED_RETENTION)
+            api.assert_called_once_with('deleteMessage', {'chat_id': 55, 'message_id': 10})
+            bot.cleanup_completed_orders(now=100000 + bot.COMPLETED_RETENTION + 60)
+            self.assertEqual(api.call_count, 1)
+        self.assertEqual(bot.stored_orders(), [])
+        self.assertIsNone(bot.last_stored_order())
+        bot.sync_shop_orders(1, {101: order(status=3)})
+        self.assertEqual(bot.stored_orders(), [])
+        bot.sync_shop_orders(1, {101: order(status=2)})
+        self.assertEqual(len(bot.stored_orders()), 1)
+
+    def test_cleanup_old_text_fallback(self):
+        self.add_existing(status=3)
+        with bot.db() as c:
+            c.execute('UPDATE orders SET completed_at=1')
+            c.execute("INSERT INTO order_messages(shop,oid,destination,mid,kind) VALUES(1,101,55,10,'text')")
+        response = bot.requests.Response()
+        response.status_code = 400
+        response._content = b'{"description":"Bad Request: message can not be deleted"}'
+        error = bot.requests.HTTPError(response=response)
+        with mock.patch.object(bot, 'tg_call', side_effect=error), mock.patch.object(bot, 'tg_edit') as edit:
+            bot.cleanup_completed_orders(now=bot.COMPLETED_RETENTION + 2)
+        edit.assert_called_once_with(55, 10, '🏁 Заказ архивирован', reply_markup={'inline_keyboard': []})
+        self.assertEqual(bot.stored_orders(), [])
+
+
 if __name__ == '__main__':
     unittest.main()

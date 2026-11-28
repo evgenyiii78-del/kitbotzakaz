@@ -3,6 +3,7 @@
 All credentials must be passed as environment variables. Never commit them.
 """
 
+import hashlib
 import html
 import json
 import logging
@@ -13,6 +14,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
@@ -23,6 +25,7 @@ SETUP_CODE = os.environ.get('SETUP_CODE', '').strip()
 ENV_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID', '').strip()
 DATABASE_PATH = Path(os.environ.get('DATABASE_PATH', '/app/data/flowwow_orders.db' if Path('/app').exists() else './data/flowwow_orders.db'))
 POLL_SECONDS = max(30, int(os.environ.get('POLL_SECONDS', '30')))
+COMPLETED_RETENTION = 48 * 60 * 60
 MAX_OLDER_CHECKS = max(1, min(30, int(os.environ.get('MAX_OLDER_CHECKS', '10'))))
 LOOKBACK_DAYS = max(1, min(7, int(os.environ.get('LOOKBACK_DAYS', '2'))))
 MOSCOW = timezone(timedelta(hours=3))
@@ -60,6 +63,8 @@ def init_db():
             ('failures', 'INTEGER NOT NULL DEFAULT 0'),
             ('message_id', 'INTEGER'),
             ('message_chat_id', 'INTEGER'),
+            ('completed_at', 'INTEGER'),
+            ('archived', 'INTEGER NOT NULL DEFAULT 0'),
         ):
             if column not in columns:
                 c.execute(f'ALTER TABLE orders ADD COLUMN {column} {definition}')
@@ -75,6 +80,20 @@ def init_db():
         c.execute("""CREATE TABLE IF NOT EXISTS sending (
                      shop INTEGER, oid INTEGER, action TEXT, destination INTEGER,
                      PRIMARY KEY(shop, oid))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS order_messages (
+                     shop INTEGER NOT NULL, oid INTEGER NOT NULL, destination INTEGER NOT NULL,
+                     mid INTEGER NOT NULL, kind TEXT NOT NULL,
+                     cleaned INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY(destination,mid))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS photo_attempts (
+                     shop INTEGER NOT NULL, oid INTEGER NOT NULL, destination INTEGER NOT NULL,
+                     photo_key TEXT NOT NULL, PRIMARY KEY(shop,oid,destination,photo_key))""")
+        # Existing cards can be cleaned; older separate alerts have no saved message IDs.
+        c.execute("""INSERT OR IGNORE INTO order_messages(shop,oid,destination,mid,kind)
+                     SELECT shop_id,order_id,message_chat_id,message_id,'text' FROM orders
+                     WHERE message_id IS NOT NULL AND message_chat_id IS NOT NULL""")
+        c.execute("""UPDATE orders SET completed_at=?
+                     WHERE status_code=3 AND completed_at IS NULL""", (int(time.time()),))
 
 
 def get_config(key):
@@ -308,7 +327,7 @@ def last_stored_order():
     Does not request or modify any live Flowwow order.
     """
     with db() as c:
-        rows = c.execute('SELECT shop_id, order_id, payload FROM orders').fetchall()
+        rows = c.execute('SELECT shop_id, order_id, payload FROM orders WHERE archived=0').fetchall()
     latest = None
     latest_key = None
     for shop_id, order_id, payload in rows:
@@ -386,9 +405,10 @@ def sync_shop_orders(shop_id, fresh):
                                  FROM orders WHERE shop_id=? AND order_id=?''',
                               (shop_id, order_id)).fetchone()
             if prior is None:
-                c.execute('''INSERT INTO orders(shop_id,order_id,payload,notified,status_code)
-                             VALUES(?,?,?,?,?)''',
-                          (shop_id, order_id, raw, 1 if baseline else 0, status))
+                c.execute('''INSERT INTO orders(shop_id,order_id,payload,notified,status_code,completed_at)
+                             VALUES(?,?,?,?,?,?)''',
+                          (shop_id, order_id, raw, 1 if baseline else 0, status,
+                           int(time.time()) if status == 3 else None))
                 continue
             old_payload, stored_status = prior
             if stored_status is None:
@@ -402,8 +422,12 @@ def sync_shop_orders(shop_id, fresh):
                 LOG.info('Status changed for order %s/%s: %s -> %s',
                          shop_id, order_id, stored_status, status)
             # Keep payload synchronized, even when status is unchanged.
-            c.execute('''UPDATE orders SET payload=?,status_code=? WHERE shop_id=? AND order_id=?''',
-                      (raw, status if status is not None else stored_status, shop_id, order_id))
+            actual = status if status is not None else stored_status
+            c.execute('''UPDATE orders SET payload=?,status_code=?,
+                         completed_at=CASE WHEN ?=3 THEN COALESCE(completed_at,?) ELSE NULL END,
+                         archived=CASE WHEN ?=3 THEN archived ELSE 0 END
+                         WHERE shop_id=? AND order_id=?''',
+                      (raw, actual, actual, int(time.time()), actual, shop_id, order_id))
         if baseline:
             c.execute('INSERT INTO shops_initialized(shop_id) VALUES(?)', (shop_id,))
     return baseline
@@ -426,19 +450,23 @@ def finish_send(conn, shop, oid, action, destination, mid):
                         WHERE shop_id=? AND order_id=?""", (mid, destination, shop, oid))
     else:
         conn.execute('UPDATE status_events SET delivered=1 WHERE event_id=?', (int(action),))
+    if mid is not None:
+        conn.execute("""INSERT OR IGNORE INTO order_messages(shop,oid,destination,mid,kind)
+                     VALUES(?,?,?,?,'text')""", (shop, oid, destination, mid))
     conn.execute('DELETE FROM sending WHERE shop=? AND oid=?', (shop, oid))
 
 
 send_lock = threading.RLock()
 
 
-def tracked_send(shop, oid, action, destination, body):
+def tracked_send(shop, oid, action, destination, body, *, reply_markup=None):
     # Keep the intent across a crash until Telegram confirms or the owner reconciles it.
     with send_lock:
         with db() as c:
             c.execute('INSERT INTO sending VALUES(?,?,?,?)', (shop, oid, action, destination))
         try:
-            result = tg_send(destination, body)
+            result = (tg_send(destination, body, reply_markup=reply_markup)
+                      if reply_markup is not None else tg_send(destination, body))
         except requests.HTTPError as exc:
             if exc.response is not None and 400 <= exc.response.status_code < 500:
                 with db() as c:
@@ -448,12 +476,153 @@ def tracked_send(shop, oid, action, destination, body):
             finish_send(c, shop, oid, action, destination, int(result['message_id']))
 
 
+def valid_photo_url(value):
+    if not isinstance(value, str) or len(value) > 4096:
+        return False
+    try:
+        parsed = urlsplit(value)
+        return parsed.scheme in ('https', 'http') and bool(parsed.hostname) and not parsed.username and not parsed.password
+    except ValueError:
+        return False
+
+
+def order_photos(order, *, include_delivery=False):
+    """One catalog image per product; optional actual delivery photos for manual viewing."""
+    result = []
+    seen = set()
+    for product in order.get('products') or []:
+        if not isinstance(product, dict):
+            continue
+        urls = product.get('images')
+        if not isinstance(urls, list):
+            continue
+        url = next((x for x in urls if valid_photo_url(x)), None)
+        if url and url not in seen:
+            seen.add(url)
+            result.append((url, str(product.get('name') or 'Товар')[:160]))
+    if include_delivery:
+        for key, label in [('photoBeforeUrl', 'Фото до доставки'), ('photoAfterUrl', 'Фото после доставки')]:
+            url = order.get(key)
+            if valid_photo_url(url) and url not in seen:
+                seen.add(url)
+                result.append((url, label))
+    return result
+
+
+def photo_keyboard(shop, oid):
+    return {'inline_keyboard': [[menu_button('📷 Фото товара', f'km:photo:{shop}:{oid}')]]}
+
+
+def send_order_photos(shop, oid, destination, order, *, automatic=False):
+    """Send separate photos so the full text card remains editable.
+    Record auto-send intent before network calls; uncertain results are not replayed.
+    """
+    photos = order_photos(order, include_delivery=not automatic)
+    sent = 0
+    for url, label in photos:
+        key = hashlib.sha256(url.encode()).hexdigest()
+        if automatic:
+            with db() as c:
+                cursor = c.execute('INSERT OR IGNORE INTO photo_attempts VALUES(?,?,?,?)',
+                                   (shop, oid, destination, key))
+                if cursor.rowcount == 0:
+                    continue
+        try:
+            message = tg_call('sendPhoto', {
+                'chat_id': destination, 'photo': url,
+                'caption': f'📷 Заказ №{oid} · {label}'}, timeout=20)
+            with db() as c:
+                c.execute("""INSERT OR IGNORE INTO order_messages(shop,oid,destination,mid,kind)
+                             VALUES(?,?,?,?,'photo')""", (shop, oid, destination, int(message['message_id'])))
+            sent += 1
+        except requests.HTTPError as exc:
+            code = exc.response.status_code if exc.response is not None else None
+            if code == 429:
+                if automatic:
+                    with db() as c:
+                        c.execute('DELETE FROM photo_attempts WHERE shop=? AND oid=? AND destination=? AND photo_key=?',
+                                  (shop, oid, destination, key))
+                raise
+            LOG.warning('Order photo not sent %s/%s (HTTP %s)', shop, oid, code)
+        except Exception as exc:
+            LOG.warning('Order photo not confirmed %s/%s: %s', shop, oid, type(exc).__name__)
+    if not automatic and sent == 0:
+        tg_send(destination, '📷 Фотографии не доступны.' if not photos else
+                '⚠️ Не удалось загрузить фотографии. Попробуйте позже.')
+
+
+def show_order_photos(destination, shop, oid):
+    with db() as c:
+        row = c.execute('SELECT payload FROM orders WHERE shop_id=? AND order_id=? AND archived=0',
+                        (shop, oid)).fetchone()
+    if row is None:
+        tg_send(destination, 'Заказ не найден или уже архивирован.')
+        return
+    order = json.loads(row[0])
+    # Use the freshest order to obtain any newly available delivery photos.
+    try:
+        order = fetch_order_detail(shop, oid)
+    except Exception as exc:
+        LOG.warning('Photo refresh failed for %s/%s: %s', shop, oid, type(exc).__name__)
+    send_order_photos(shop, oid, destination, order)
+
+
+def cleanup_completed_orders(now=None):
+    """Hide completed orders after 48h; best-effort Telegram message cleanup."""
+    now = int(time.time()) if now is None else int(now)
+    with send_lock, db() as c:
+        c.execute("""UPDATE orders SET archived=1 WHERE status_code=3 AND archived=0
+                    AND completed_at IS NOT NULL AND completed_at<=? AND notified=1
+                    AND NOT EXISTS(SELECT 1 FROM sending s WHERE s.shop=orders.shop_id AND s.oid=orders.order_id)
+                    AND NOT EXISTS(SELECT 1 FROM status_events e WHERE e.shop_id=orders.shop_id
+                                    AND e.order_id=orders.order_id AND e.delivered=0)""",
+                  (now - COMPLETED_RETENTION,))
+        rows = c.execute("""SELECT m.shop,m.oid,m.destination,m.mid,m.kind FROM order_messages m
+                    JOIN orders o ON o.shop_id=m.shop AND o.order_id=m.oid
+                    WHERE o.archived=1 AND m.cleaned=0 LIMIT 50""").fetchall()
+    for shop, oid, destination, mid, kind in rows:
+        # Telegram's Bot API normally cannot delete messages older than 48h from sending.
+        try:
+            tg_call('deleteMessage', {'chat_id': destination, 'message_id': mid})
+        except requests.HTTPError as exc:
+            if exc.response is None:
+                continue
+            code = exc.response.status_code
+            body = exc.response.text.lower()
+            if code == 429:
+                return
+            if code == 400 and 'message to delete not found' in body:
+                pass
+            elif code == 400:
+                try:
+                    if kind == 'photo':
+                        tg_call('editMessageCaption', {'chat_id': destination, 'message_id': mid,
+                                'caption': '🏁 Заказ архивирован', 'reply_markup': {'inline_keyboard': []}})
+                    else:
+                        tg_edit(destination, mid, '🏁 Заказ архивирован',
+                                reply_markup={'inline_keyboard': []})
+                except requests.HTTPError as edit_exc:
+                    if edit_exc.response is None or edit_exc.response.status_code not in (400, 403, 404):
+                        continue
+                    LOG.warning('Telegram cannot clean archived message %s/%s (%s)', shop, oid, mid)
+                except Exception:
+                    continue
+            elif code in (403, 404):
+                LOG.warning('Telegram cannot delete archived message %s/%s (%s)', shop, oid, mid)
+            else:
+                continue
+        except Exception:
+            continue
+        with db() as c:
+            c.execute('UPDATE order_messages SET cleaned=1 WHERE destination=? AND mid=?', (destination, mid))
+
+
 def deliver_shop_updates(shop_id, name, destination):
     if int(get_config('tg_pause_until') or 0) > time.time():
         return
     with db() as c:
         pending = c.execute("""SELECT order_id,payload,message_id,message_chat_id,failures
-             FROM orders o WHERE shop_id=? AND retry_at<=? AND
+             FROM orders o WHERE shop_id=? AND archived=0 AND retry_at<=? AND
              NOT EXISTS (SELECT 1 FROM sending WHERE shop=o.shop_id AND oid=o.order_id)
              AND (notified=0 OR EXISTS (
                  SELECT 1 FROM status_events e WHERE e.shop_id=o.shop_id AND e.order_id=o.order_id
@@ -465,13 +634,14 @@ def deliver_shop_updates(shop_id, name, destination):
             card = format_order(payload, name, title=title)
             if mid is not None and chat == destination:
                 try:
-                    tg_edit(destination, mid, card)
+                    tg_edit(destination, mid, card, reply_markup=photo_keyboard(shop_id, oid))
                 except requests.HTTPError as exc:
                     if not is_missing_edit_target(exc):
                         raise
                     mid = None
             if mid is None or chat != destination:
-                tracked_send(shop_id, oid, 'card', destination, card)
+                send_order_photos(shop_id, oid, destination, payload, automatic=True)
+                tracked_send(shop_id, oid, 'card', destination, card, reply_markup=photo_keyboard(shop_id, oid))
             with db() as c:
                 events = c.execute("""SELECT event_id,new_status FROM status_events
                         WHERE shop_id=? AND order_id=? AND delivered=0 ORDER BY event_id""",
@@ -520,6 +690,7 @@ def poll_once():
             tg_send(destination, f'✅ Мониторинг Flowwow включён. Магазин: <b>{esc(name)}</b>. '
                                  f'Ранее созданные заказы не отправляю.')
         deliver_shop_updates(shop_id, name, destination)
+    cleanup_completed_orders()
     put_config('last_sync_at', datetime.now(MOSCOW).strftime('%d.%m.%Y %H:%M:%S'))
 
 
@@ -624,7 +795,7 @@ def menu_button(label, data):
 def stored_orders():
     """Read the locally synchronized orders. Browsing the menu does not call Flowwow."""
     with db() as c:
-        rows = c.execute('SELECT shop_id,order_id,payload,status_code FROM orders').fetchall()
+        rows = c.execute('SELECT shop_id,order_id,payload,status_code FROM orders WHERE archived=0').fetchall()
     result = []
     for shop_id, oid, raw, code in rows:
         try:
@@ -744,7 +915,7 @@ def menu_last():
     shop_id, oid, payload, _, _ = row[0]
     name = get_config(f'shop_name_{shop_id}') or f'Магазин №{shop_id}'
     text = format_order(payload, name, title='🕒 <b>Последний сохранённый заказ</b>')
-    return text, {'inline_keyboard': [[menu_button('🏠 Меню', 'km:h')]]}
+    return text, {'inline_keyboard': photo_keyboard(shop_id, oid)['inline_keyboard'] + [[menu_button('🏠 Меню', 'km:h')]]}
 
 
 def render_menu_callback(data):
@@ -770,14 +941,14 @@ def render_menu_callback(data):
         if category not in MENU_CATEGORIES:
             return menu_home()
         with db() as c:
-            item = c.execute('SELECT payload FROM orders WHERE shop_id=? AND order_id=?',
+            item = c.execute('SELECT payload FROM orders WHERE shop_id=? AND order_id=? AND archived=0',
                              (shop_id, oid)).fetchone()
         if item is None:
             return 'Заказ не найден в локальной базе.', {'inline_keyboard': [
                 [menu_button('◀️ К списку', f'km:{category}:{page}')]]}
         payload = json.loads(item[0])
         name = get_config(f'shop_name_{shop_id}') or f'Магазин №{shop_id}'
-        rows = [[menu_button('◀️ К списку', f'km:{category}:{page}'), menu_button('🏠 Меню', 'km:h')]]
+        rows = photo_keyboard(shop_id, oid)['inline_keyboard'] + [[menu_button('◀️ К списку', f'km:{category}:{page}'), menu_button('🏠 Меню', 'km:h')]]
         title = '🍰 <b>Карточка заказа</b>'
         return format_order(payload, name, title=title), {'inline_keyboard': rows}
     return menu_home()
@@ -807,6 +978,11 @@ def handle_callback(call):
     tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
     if data == 'km:allaccepted':
         send_accepted_orders(ident)
+        return
+    if data.startswith('km:photo:'):
+        parts = data.split(':')
+        if len(parts) == 4 and all(p.isdecimal() for p in parts[2:]):
+            show_order_photos(ident, int(parts[2]), int(parts[3]))
         return
     body, markup = render_menu_callback(data)
     if message_id is not None:
@@ -976,7 +1152,8 @@ def handle_update(update):
         else:
             shop_id, order = latest
             name = get_config(f'shop_name_{shop_id}') or f'Магазин №{shop_id}'
-            tg_send(ident, format_order(order, name, title='📋 <b>Последний сохранённый заказ Flowwow</b>'))
+            tg_send(ident, format_order(order, name, title='📋 <b>Последний сохранённый заказ Flowwow</b>'),
+                    reply_markup=photo_keyboard(shop_id, order['id']))
     elif action == '/teststatus':
         demo = {'id': 'TEST', 'createdDate': int(datetime.now(MOSCOW).timestamp()),
                 'status': 1, 'products': [{'name': 'Тестовый бенто-торт', 'count': 1,
