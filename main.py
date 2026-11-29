@@ -15,7 +15,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import requests
 
@@ -313,6 +313,24 @@ def compact_delivery(start, end=None):
     return f'{first} — {last}'
 
 
+def format_map_address(address):
+    """Link only the street/building portion, never apartment or access details."""
+    address = str(address).strip()
+    if not address:
+        return ''
+    # Flowwow normally separates delivery instructions with semicolons.
+    # Also handle comma-delimited or newline-delimited apartment/access details.
+    match = re.search(
+        r'[;\n]|(?:^|[\s,])(?:подъезд|подьезд|парадная|домофон|код|этаж|квартира|кв\.?|офис|оф\.?|комната|помещение|шлагбаум|калитка|ворота|вход|пропуск)(?=\s|[.,:№#\d]|$)',
+        address, flags=re.IGNORECASE)
+    building = (address[:match.start()] if match else address).rstrip(' ,;')
+    if not building:
+        return esc(address)
+    suffix = address[len(building):]
+    url = 'https://yandex.ru/maps/?' + urlencode({'text': building})
+    return f'<a href="{html.escape(url, quote=True)}">{esc(building)}</a>{esc(suffix)}'
+
+
 def format_order(order, shop_name, *, title='🔔 <b>Новый заказ Flowwow!</b>'):
     order_id = order.get('id', '—')
     lines = [title, f'<b>Заказ № {esc(order_id)}</b>']
@@ -348,7 +366,8 @@ def format_order(order, shop_name, *, title='🔔 <b>Новый заказ Floww
     for label, key in [('📍 Адрес', 'address'), ('💬 Комментарий', 'comment'),
                        ('📝 Для магазина', 'shopAdditionalInfo'), ('💌 Текст открытки', 'message')]:
         if order.get(key):
-            details.append(f'<b>{esc(label)}:</b> {esc(order[key])}')
+            value = format_map_address(order[key]) if key == 'address' else esc(order[key])
+            details.append(f'<b>{esc(label)}:</b> {value}')
     if details:
         lines.extend(['', *details])
     photos = order_photos(order)

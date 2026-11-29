@@ -406,6 +406,32 @@ class OrderTrackerTests(unittest.TestCase):
         self.assertEqual(bot.compact_delivery(first, last), '29.11.2026 · 18:30–20:30')
         self.assertEqual(bot.compact_delivery(first, overnight), '29.11.2026 18:30 — 30.11.2026 01:30')
 
+    def test_yandex_address_link_excludes_access_details(self):
+        from urllib.parse import parse_qs, urlsplit
+        import re
+        for address in (
+            'Москва, Тестовая улица, 20к1; Подъезд 3, код 1234, этаж 2, кв 47',
+            'Москва, Тестовая улица, 20к1, кв. 47, домофон 1234',
+            'Москва, Тестовая улица, 20к1\nэтаж 2',
+        ):
+            result = bot.format_map_address(address)
+            url = re.search(r'href="([^"]+)"', result).group(1)
+            parsed = urlsplit(url)
+            self.assertEqual(parsed.netloc, 'yandex.ru')
+            self.assertEqual(parse_qs(parsed.query)['text'], ['Москва, Тестовая улица, 20к1'])
+            self.assertEqual(re.sub(r'</?a[^>]*>', '', result), address)
+        self.assertEqual(bot.format_map_address(''), '')
+
+    def test_map_link_does_not_replace_catalog_preview(self):
+        item = order(status=2)
+        item['address'] = 'Москва, Тестовая улица, 20'
+        item['products'][0]['images'] = ['https://example.com/a.jpg']
+        card = bot.format_order(item, 'КиТ')
+        self.assertIn('https://yandex.ru/maps/?text=', card)
+        self.assertEqual(bot.card_preview_options(card)['url'], 'https://example.com/a.jpg')
+        item['products'][0].pop('images')
+        self.assertEqual(bot.card_preview_options(bot.format_order(item, 'КиТ')), {'is_disabled': True})
+
     def test_compact_card_keeps_details_and_photo_links(self):
         item = order(status=2)
         item['products'][0]['images'] = ['https://example.com/a.jpg']
