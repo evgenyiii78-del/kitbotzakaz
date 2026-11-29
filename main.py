@@ -66,6 +66,8 @@ def init_db():
             ('message_chat_id', 'INTEGER'),
             ('completed_at', 'INTEGER'),
             ('archived', 'INTEGER NOT NULL DEFAULT 0'),
+            ('detail_retry_at', 'INTEGER NOT NULL DEFAULT 0'),
+            ('detail_404_count', 'INTEGER NOT NULL DEFAULT 0'),
         ):
             if column not in columns:
                 c.execute(f'ALTER TABLE orders ADD COLUMN {column} {definition}')
@@ -420,10 +422,12 @@ def fetch_order_detail(shop_id, order_id):
 
 def refresh_stored_orders(shop_id, fresh):
     """Check older unfinished orders in bounded rotating batches."""
+    now = int(time.time())
     with db() as c:
         rows = c.execute('''SELECT order_id,payload,status_code FROM orders
                             WHERE shop_id=? AND (status_code IS NULL OR status_code != 3)
-                            ORDER BY order_id''', (shop_id,)).fetchall()
+                            AND detail_retry_at<=?
+                            ORDER BY order_id''', (shop_id, now)).fetchall()
     remaining = []
     for oid, payload, status in rows:
         if oid in fresh:
@@ -449,7 +453,21 @@ def refresh_stored_orders(shop_id, fresh):
             raise
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else '?'
-            LOG.warning('Cannot refresh older order %s/%s (HTTP %s)', shop_id, order_id, status)
+            if status == 404:
+                # A missing order is not proof of cancellation or completion.
+                # Keep its history and retry independently of the notification queue.
+                with db() as c:
+                    row = c.execute('SELECT detail_404_count FROM orders WHERE shop_id=? AND order_id=?',
+                                    (shop_id, order_id)).fetchone()
+                    failures = (row[0] if row else 0) + 1
+                    delay = min(6 * 3600, 15 * 60 * 2**min(failures - 1, 5))
+                    c.execute('''UPDATE orders SET detail_404_count=?,detail_retry_at=?
+                                 WHERE shop_id=? AND order_id=?''',
+                              (failures, int(time.time()) + delay, shop_id, order_id))
+                LOG.warning('Older order %s/%s unavailable (HTTP 404); retry in %s min',
+                            shop_id, order_id, delay // 60)
+            else:
+                LOG.warning('Cannot refresh older order %s/%s (HTTP %s)', shop_id, order_id, status)
         except Exception as exc:
             LOG.warning('Cannot refresh older order %s/%s: %s', shop_id, order_id, type(exc).__name__)
 
@@ -485,7 +503,8 @@ def sync_shop_orders(shop_id, fresh):
             actual = status if status is not None else stored_status
             c.execute('''UPDATE orders SET payload=?,status_code=?,
                          completed_at=CASE WHEN ?=3 THEN COALESCE(completed_at,?) ELSE NULL END,
-                         archived=CASE WHEN ?=3 THEN archived ELSE 0 END
+                         archived=CASE WHEN ?=3 THEN archived ELSE 0 END,
+                         detail_retry_at=0,detail_404_count=0
                          WHERE shop_id=? AND order_id=?''',
                       (raw, actual, actual, int(time.time()), actual, shop_id, order_id))
         if baseline:

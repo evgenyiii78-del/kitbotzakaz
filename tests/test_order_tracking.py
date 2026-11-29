@@ -132,6 +132,45 @@ class OrderTrackerTests(unittest.TestCase):
         fetch.assert_called_once_with(1, 101)
         self.assertEqual(fresh[101]['status'], 4)
 
+    def test_missing_old_order_backoff_survives_restart_and_recovers(self):
+        self.add_existing(status=2, oid=101)
+        self.add_existing(status=2, oid=102)
+        response = bot.requests.Response()
+        response.status_code = 404
+        error = bot.requests.HTTPError(response=response)
+
+        def detail(shop, oid):
+            if oid == 101:
+                raise error
+            return order(oid, 2)
+
+        with mock.patch.object(bot.time, 'time', return_value=100000), mock.patch.object(
+                bot, 'fetch_order_detail', side_effect=detail) as fetch:
+            fresh = {}
+            bot.refresh_stored_orders(1, fresh)
+            self.assertIn(102, fresh)
+            self.assertNotIn(101, fresh)
+            self.assertEqual(fetch.call_count, 2)
+        with bot.db() as c:
+            self.assertEqual(c.execute('SELECT status_code,detail_404_count,detail_retry_at FROM orders WHERE order_id=101').fetchone(),
+                             (2, 1, 100900))
+        bot.init_db()
+        with mock.patch.object(bot.time, 'time', return_value=100030), mock.patch.object(
+                bot, 'fetch_order_detail', side_effect=detail) as fetch:
+            bot.refresh_stored_orders(1, {})
+            fetch.assert_called_once_with(1, 102)
+        with mock.patch.object(bot.time, 'time', return_value=100900), mock.patch.object(
+                bot, 'fetch_order_detail', side_effect=detail):
+            bot.refresh_stored_orders(1, {})
+        with bot.db() as c:
+            self.assertEqual(c.execute('SELECT detail_404_count,detail_retry_at FROM orders WHERE order_id=101').fetchone(),
+                             (2, 102700))
+        # A successful list/detail response resets the delay immediately.
+        bot.sync_shop_orders(1, {101: order(101, 2)})
+        with bot.db() as c:
+            self.assertEqual(c.execute('SELECT detail_404_count,detail_retry_at FROM orders WHERE order_id=101').fetchone(),
+                             (0, 0))
+
     def test_completed_orders_are_not_rechecked(self):
         self.add_existing(status=3)
         with mock.patch.object(bot, 'fetch_order_detail') as fetch:
