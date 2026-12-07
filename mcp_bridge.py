@@ -85,11 +85,15 @@ def launch(send, directory, tool=None, limit=5):
                 if any(k not in args for k in required):
                     return "Инструмент требует дополнительные параметры."
                 result = await run(storage, REDIRECT, redirect, callback, tool, args)
-                import json
-                return json.dumps(result, ensure_ascii=False)
+                return result
 
             result = asyncio.run(asyncio.wait_for(execute(), timeout=240))
-            send(html.escape(result[:1800]))
+            if isinstance(result, dict):
+                from mcp_format import render
+                for message in render(result, tool, limit):
+                    send(message)
+            else:
+                send(html.escape(result))
         except Exception:
             send("MCP: операция не выполнена. Проверьте авторизацию и настройки.")
         finally:
