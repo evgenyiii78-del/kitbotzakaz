@@ -958,7 +958,7 @@ def menu_home():
         [menu_button('🕒 Последний заказ', 'km:l'),
          menu_button('📊 Статистика', 'km:s')],
         [menu_button('📋 Все принятые из Flowwow', 'km:allaccepted')],
-        [menu_button('🔐 Flowwow MCP', 'km:mcp')],
+        [menu_button('📈 KiT Analytics', 'km:analytics:7'), menu_button('📋 Каталог', 'km:mcp')],
         [menu_button('🔄 Обновить список', 'km:h')]
     ]}
     return body, markup
@@ -1108,6 +1108,19 @@ def handle_callback(call):
             tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
         return
     tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
+    if data.startswith('km:analytics:'):
+        if kind != 'private' or ident != owner or user_id != owner:
+            tg_send(ident, 'Аналитика доступна только владельцу в личном чате.')
+            return
+        periods = {'km:analytics:1': 1, 'km:analytics:7': 7, 'km:analytics:30': 30}
+        if data in periods:
+            from kit_analytics import report
+            with db() as c:
+                rows = c.execute('SELECT payload,status_code FROM orders WHERE status_code=3').fetchall()
+            tg_send(ident, report(rows, periods[data]), reply_markup={'inline_keyboard': [
+                [menu_button('Сегодня', 'km:analytics:1'), menu_button('7 дней', 'km:analytics:7'), menu_button('30 дней', 'km:analytics:30')],
+                [menu_button('🏠 Меню', 'km:h')]]})
+        return
     if data.startswith('km:mcp'):
         if kind != 'private' or ident != owner or user_id != owner:
             tg_send(ident, 'MCP доступен только владельцу в личном чате.')
@@ -1115,11 +1128,10 @@ def handle_callback(call):
         if data == 'km:mcp':
             tg_send(ident, '🔐 Flowwow MCP · только чтение', reply_markup={'inline_keyboard': [
                 [menu_button('Подключить / проверить', 'km:mcp:auth')],
-                [menu_button('Остатки ≤ 5', 'km:mcp:stock')],
                 [menu_button('Аудит каталога', 'km:mcp:audit')],
                 [menu_button('Назад', 'km:h')]]})
             return
-        actions = {'km:mcp:auth': None, 'km:mcp:stock': 'find_low_stock_products',
+        actions = {'km:mcp:auth': None,
                    'km:mcp:audit': 'audit_product_catalog'}
         if data in actions:
             mcp_bridge.launch(lambda body: tg_send(ident, body),
