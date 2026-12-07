@@ -86,10 +86,10 @@ def launch(send, directory, tool=None, limit=5):
                 if tool == "find_low_stock_products":
                     candidates = [k for k in props if k in ("threshold", "max_stock", "max_quantity", "stock_threshold")]
                     if len(candidates) != 1:
-                        return "Не удалось однозначно определить параметр остатка."
+                        return "Инструмент: " + tool + "\nСхема параметров:\n" + __import__("json").dumps(schema[tool], ensure_ascii=False)[:2800]
                     args[candidates[0]] = limit
                 if any(k not in args for k in required):
-                    return "Инструмент требует дополнительные параметры."
+                    return "Инструмент: " + tool + "\nОбязательные параметры: " + ", ".join(required) + "\nСхема параметров:\n" + __import__("json").dumps(schema[tool], ensure_ascii=False)[:2800]
                 result = await run(storage, REDIRECT, redirect, callback, tool, args)
                 return result
 
