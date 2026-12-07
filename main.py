@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 import requests
+import mcp_bridge
 
 FLOWWOW_BASE = 'https://apis.flowwow.com'
 FLOWWOW_TOKEN = os.environ.get('FLOWWOW_TOKEN', '').strip()
@@ -957,6 +958,7 @@ def menu_home():
         [menu_button('🕒 Последний заказ', 'km:l'),
          menu_button('📊 Статистика', 'km:s')],
         [menu_button('📋 Все принятые из Flowwow', 'km:allaccepted')],
+        [menu_button('🔐 Flowwow MCP', 'km:mcp')],
         [menu_button('🔄 Обновить список', 'km:h')]
     ]}
     return body, markup
@@ -1106,6 +1108,23 @@ def handle_callback(call):
             tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
         return
     tg_call('answerCallbackQuery', {'callback_query_id': call['id']}, timeout=10)
+    if data.startswith('km:mcp'):
+        if kind != 'private' or ident != owner or user_id != owner:
+            tg_send(ident, 'MCP доступен только владельцу в личном чате.')
+            return
+        if data == 'km:mcp':
+            tg_send(ident, '🔐 Flowwow MCP · только чтение', reply_markup={'inline_keyboard': [
+                [menu_button('Подключить / проверить', 'km:mcp:auth')],
+                [menu_button('Остатки ≤ 5', 'km:mcp:stock')],
+                [menu_button('Аудит каталога', 'km:mcp:audit')],
+                [menu_button('Назад', 'km:h')]]})
+            return
+        actions = {'km:mcp:auth': None, 'km:mcp:stock': 'find_low_stock_products',
+                   'km:mcp:audit': 'audit_product_catalog'}
+        if data in actions:
+            mcp_bridge.launch(lambda body: tg_send(ident, body),
+                              DATABASE_PATH.parent / 'mcp_oauth', actions[data])
+        return
     if data == 'km:allaccepted':
         send_accepted_orders(ident)
         return
@@ -1347,6 +1366,10 @@ def main():
     if SETUP_CODE and len(SETUP_CODE) < 8:
         raise SystemExit('SETUP_CODE must contain at least 8 characters')
     init_db()
+    try:
+        mcp_bridge.start()
+    except Exception:
+        LOG.warning('MCP callback unavailable; order polling continues')
     configure_telegram_menu()
     LOG.info('@zakazKiT_bot started; checking every %s seconds', POLL_SECONDS)
     task = threading.Thread(target=worker, daemon=True)
