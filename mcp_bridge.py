@@ -47,7 +47,7 @@ def start():
     server = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("MCP_PORT", "3000"))), Callback)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-def launch(send, directory, tool=None, limit=5):
+def launch(send, directory, tool=None, limit=5, shops_provider=None):
     if not REDIRECT:
         send("MCP не настроен: отсутствует MCP_REDIRECT_URI.")
         return
@@ -83,8 +83,17 @@ def launch(send, directory, tool=None, limit=5):
                 props = schema[tool].get("properties", {})
                 required = schema[tool].get("required", [])
                 args = {}
+                if "shop_id" in props:
+                    shops = await asyncio.to_thread(shops_provider) if shops_provider else {}
+                    if len(shops) != 1:
+                        return "Для MCP необходим один однозначно определённый магазин."
+                    args["shop_id"] = int(next(iter(shops)))
+                if "page" in props:
+                    args["page"] = 0
+                if tool == "audit_product_catalog" and "limit" in props:
+                    args["limit"] = 100
                 if tool == "find_low_stock_products":
-                    candidates = [k for k in props if k in ("threshold", "max_stock", "max_quantity", "stock_threshold")]
+                    candidates = [k for k in props if k in ("threshold", "max_stock", "max_quantity", "stock_threshold", "stock_limit", "max_stock_quantity")]
                     if len(candidates) != 1:
                         return "Инструмент: " + tool + "\nСхема параметров:\n" + __import__("json").dumps(schema[tool], ensure_ascii=False)[:2800]
                     args[candidates[0]] = limit
@@ -100,8 +109,8 @@ def launch(send, directory, tool=None, limit=5):
                     send(message)
             else:
                 send(html.escape(result))
-        except Exception:
-            send("MCP: операция не выполнена. Проверьте авторизацию и настройки.")
+        except Exception as exc:
+            send("MCP: операция не выполнена. Тип ошибки: " + html.escape(type(exc).__name__))
         finally:
             _active.clear()
             _lock.release()
