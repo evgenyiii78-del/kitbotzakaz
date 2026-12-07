@@ -1123,7 +1123,8 @@ def handle_callback(call):
                    'km:mcp:audit': 'audit_product_catalog'}
         if data in actions:
             mcp_bridge.launch(lambda body: tg_send(ident, body),
-                              DATABASE_PATH.parent / 'mcp_oauth', actions[data])
+                              DATABASE_PATH.parent / 'mcp_oauth', actions[data],
+                              shops_provider=fetch_shops)
         return
     if data == 'km:allaccepted':
         send_accepted_orders(ident)
