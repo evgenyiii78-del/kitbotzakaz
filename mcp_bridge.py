@@ -1,6 +1,7 @@
 """Optional Bothost bridge; never accepts a Flowwow API token."""
 import asyncio
 import html
+import hmac
 import os
 import queue
 import threading
@@ -11,6 +12,7 @@ REDIRECT = os.environ.get("MCP_REDIRECT_URI", "")
 _pending = queue.Queue(maxsize=1)
 _lock = threading.Lock()
 _active = threading.Event()
+_expected_state = ''
 
 class Callback(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -24,7 +26,7 @@ class Callback(BaseHTTPRequestHandler):
             params = parse_qs(parsed.query)
             code = params.get("code", [""])[0]
             state = params.get("state", [""])[0]
-            if _active.is_set() and code and state:
+            if _active.is_set() and code and state and hmac.compare_digest(state, _expected_state):
                 try:
                     _pending.put_nowait((code, state))
                     status, message = 200, "Return to Telegram to check authorization."
@@ -60,6 +62,10 @@ def launch(send, directory, tool=None, limit=5):
                 _pending.get_nowait()
 
             async def redirect(url):
+                global _expected_state
+                _expected_state = parse_qs(urlsplit(url).query).get('state', [''])[0]
+                if not _expected_state:
+                    raise RuntimeError('Missing OAuth state')
                 _active.set()
                 send("Откройте страницу Flowwow: " + html.escape(url))
 
